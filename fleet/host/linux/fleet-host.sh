@@ -669,6 +669,9 @@ free_tcp_port() {
 }
 
 trigger_background_cleanup() {
+    # Release slot and run locks before cleanup so queued jobs can proceed immediately
+    # and idle-only custom runtime pruning can run on the last job out.
+    release_locks
     local cleanup_bin="$FLEET_ROOT/bin/fleet-cleanup.sh"
     if [[ -x "$cleanup_bin" ]]; then
         "$cleanup_bin" --root "$FLEET_ROOT" --quiet >/dev/null 2>&1 8>&- 9>&- || true

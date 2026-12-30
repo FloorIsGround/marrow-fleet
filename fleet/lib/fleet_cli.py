@@ -179,7 +179,9 @@ def _build_local_linux_marrow_for_cpu(cfg: FleetConfig, target_cpu: str, version
     base_cc = Path.home() / ".local/bin/clang-blood"
     base_cc_str = str(base_cc) if base_cc.is_file() else (shutil.which("clang") or "clang")
 
-    with tempfile.TemporaryDirectory(prefix=f"marrow-src-{target_cpu}-") as td:
+    tmp_root = Path(local_host.resolved_fleet_root) / "tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"marrow-src-{target_cpu}-", dir=tmp_root) as td:
         td_path = Path(td)
         src_dir = td_path / "marrow"
         clone = subprocess.run(
@@ -833,7 +835,9 @@ def ensure_linux_clot(
         elif shutil.which("clang"):
             base_cc = shutil.which("clang") or ""
 
-    with tempfile.TemporaryDirectory(prefix="marrow-fleet-build-") as td:
+    tmp_root = Path(local_host.resolved_fleet_root) / "tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="marrow-fleet-build-", dir=tmp_root) as td:
         td_path = Path(td)
         if target_cpu and base_cc:
             cc_wrap = td_path / "clang-target.sh"

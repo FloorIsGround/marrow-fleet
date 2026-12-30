@@ -346,7 +346,9 @@ def _build_linux_native(cfg: FleetConfig, src_dir: Path, out_dir: Path, target_c
     (out_dir / "bin").mkdir(parents=True, exist_ok=True)
     (out_dir / "lib").mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix=f"marrow-nat-{cpu_label}-") as td:
+    tmp_root = Path(local_host.resolved_fleet_root) / "tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"marrow-nat-{cpu_label}-", dir=tmp_root) as td:
         td_path = Path(td)
         bcache = td_path / "blood-cache"
         bcache.mkdir(mode=0o700)
@@ -582,7 +584,9 @@ def build_and_install_runtime(
         "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
-    with tempfile.TemporaryDirectory(prefix=f"marrow-rt-{runtime_id}-") as td:
+    tmp_root = Path(cfg.controller_host.resolved_fleet_root) / "tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"marrow-rt-{runtime_id}-", dir=tmp_root) as td:
         td_path = Path(td)
         src_dir = td_path / "src"
         _export_source_tree(spec, src_dir)

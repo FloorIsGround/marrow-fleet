@@ -10,6 +10,7 @@ import os
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1322,7 +1323,7 @@ def run_single_job(
             ]
             if job.seed:
                 cmd_parts += ["--seed", job.seed]
-        cmd_str = " ".join(shlex.quote(p) for p in cmd_parts)
+        cmd_str = "exec " + " ".join(shlex.quote(p) for p in cmd_parts)
         stage_mult = (1 + len(job.restart_phases)) if job.kind == "server" else (2 if job.kind == "multiplayer" else 1)
         outer_timeout = (job.timeout_sec + job.stop_timeout_sec) * stage_mult + int(cfg.defaults.get("queue_timeout_sec", 900)) + 60
         res = run_linux(host, cmd_str, timeout=outer_timeout)
@@ -2782,6 +2783,10 @@ def _normalize_dash_values(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    def _on_term(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_term)
     parser = build_parser()
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(_normalize_dash_values(raw_argv))

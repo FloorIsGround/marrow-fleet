@@ -49,6 +49,7 @@ shift || true
 SLOT_FD=""
 ACTIVE_LOCK_FD=""
 RUN_TMP=""
+ACTIVE_CHILD_PID=""
 
 gen_run_nonce() {
     od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -d ' \n' || printf '%08x' "$((RANDOM * 65536 + RANDOM))"
@@ -71,18 +72,191 @@ claim_run_out_dir() {
     ACTIVE_LOCK_FD=8
 }
 
+terminate_active_child() {
+    local cpid="${ACTIVE_CHILD_PID:-}"
+    ACTIVE_CHILD_PID=""
+    if [[ -n "$cpid" ]]; then
+        kill -TERM "$cpid" 2>/dev/null || true
+        local waited=0
+        while kill -0 "$cpid" 2>/dev/null && (( waited < 50 )); do
+            sleep 0.1
+            waited=$((waited + 1))
+        done
+        if kill -0 "$cpid" 2>/dev/null; then
+            kill -KILL "$cpid" 2>/dev/null || true
+        fi
+        wait "$cpid" 2>/dev/null || true
+    fi
+}
+
 release_locks() {
+    terminate_active_child
     if [[ -n "$RUN_TMP" && -d "$RUN_TMP" ]]; then
         rm -rf "$RUN_TMP" || true
     fi
     if [[ -n "$ACTIVE_LOCK_FD" ]]; then
         eval "exec ${ACTIVE_LOCK_FD}>&-" 2>/dev/null || true
+        ACTIVE_LOCK_FD=""
     fi
     if [[ -n "$SLOT_FD" ]]; then
         eval "exec ${SLOT_FD}>&-" 2>/dev/null || true
+        SLOT_FD=""
     fi
 }
+
+on_signal() {
+    local sig="$1"
+    local code="$2"
+    trap - INT TERM HUP
+    echo "[fleet-host] received SIG${sig}; terminating active child tree and releasing slot..." >&2
+    terminate_active_child
+    exit "$code"
+}
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
+trap 'on_signal HUP 129' HUP
 trap release_locks EXIT
+
+# Supervise a child command in an isolated session/process group with:
+# - lock FDs 8 & 9 closed so no descendant ever holds slot/.active locks,
+# - PR_SET_PDEATHSIG(SIGTERM) so even SIGKILL of fleet-host.sh tears down the child tree,
+# - PR_SET_CHILD_SUBREAPER so orphaned grandchildren (e.g. Minecraft JVM after mc-driver exits)
+#   are adopted here instead of systemd and killed on exit or cancellation.
+_ISOLATED_SUPERVISOR_PY='
+import ctypes, os, signal, subprocess, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+cwd = None
+if len(args) >= 2 and args[0] == "--cwd":
+    cwd = args[1]
+    args = args[2:]
+if not args:
+    sys.exit(2)
+
+initial_ppid = os.getppid()
+try:
+    libc = ctypes.CDLL("libc.so.6")
+    libc.prctl(1, signal.SIGTERM, 0, 0, 0)   # PR_SET_PDEATHSIG = 1
+    libc.prctl(36, 1, 0, 0, 0)               # PR_SET_CHILD_SUBREAPER = 36
+except Exception:
+    pass
+
+if os.getppid() != initial_ppid:
+    sys.exit(143)
+
+def list_descendants(root_pid):
+    found = []
+    stack = [root_pid]
+    seen = {root_pid}
+    while stack:
+        pid = stack.pop()
+        for child_file in Path(f"/proc/{pid}/task").glob("*/children"):
+            try:
+                raw = child_file.read_text(encoding="ascii", errors="ignore").split()
+            except OSError:
+                continue
+            for tok in raw:
+                if tok.isdigit():
+                    cp = int(tok)
+                    if cp not in seen:
+                        seen.add(cp)
+                        found.append(cp)
+                        stack.append(cp)
+    return found
+
+def reap_nonblocking():
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid <= 0:
+                break
+        except ChildProcessError:
+            break
+
+def pgid_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+stop_sig = 0
+proc = None
+
+def on_sig(signum, _frame):
+    global stop_sig
+    stop_sig = signum
+    if proc is not None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(_s, on_sig)
+
+proc = subprocess.Popen(args, cwd=cwd, start_new_session=True, close_fds=True)
+pgid = proc.pid
+rc = 0
+try:
+    while True:
+        res = proc.poll()
+        if res is not None:
+            rc = res
+            break
+        if stop_sig:
+            rc = 128 + stop_sig
+            break
+        if os.getppid() != initial_ppid:
+            stop_sig = signal.SIGTERM
+            rc = 143
+            break
+        time.sleep(0.05)
+finally:
+    my_pid = os.getpid()
+    def send_all(sig):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        for dp in list_descendants(my_pid):
+            try:
+                os.kill(dp, sig)
+            except ProcessLookupError:
+                pass
+    reap_nonblocking()
+    if pgid_alive(pgid) or list_descendants(my_pid):
+        send_all(signal.SIGTERM)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            reap_nonblocking()
+            if not pgid_alive(pgid) and not list_descendants(my_pid):
+                break
+            time.sleep(0.05)
+        if pgid_alive(pgid) or list_descendants(my_pid):
+            send_all(signal.SIGKILL)
+            kill_deadline = time.monotonic() + 1.0
+            while time.monotonic() < kill_deadline:
+                reap_nonblocking()
+                if not pgid_alive(pgid) and not list_descendants(my_pid):
+                    break
+                time.sleep(0.05)
+    reap_nonblocking()
+
+sys.exit(rc)
+'
+
+run_isolated() {
+    local rc=0
+    python3 -c "$_ISOLATED_SUPERVISOR_PY" "$@" 8>&- 9>&- &
+    ACTIVE_CHILD_PID=$!
+    wait "$ACTIVE_CHILD_PID" || rc=$?
+    ACTIVE_CHILD_PID=""
+    return "$rc"
+}
 
 acquire_slot() {
     local pool="$1"
@@ -182,7 +356,7 @@ free_tcp_port() {
 trigger_background_cleanup() {
     local cleanup_bin="$FLEET_ROOT/bin/fleet-cleanup.sh"
     if [[ -x "$cleanup_bin" ]]; then
-        "$cleanup_bin" --root "$FLEET_ROOT" --quiet >/dev/null 2>&1 || true
+        "$cleanup_bin" --root "$FLEET_ROOT" --quiet >/dev/null 2>&1 8>&- 9>&- || true
     fi
 }
 
@@ -653,11 +827,11 @@ PY
             mkfifo "$FIFO"
             START_TS="$(date +%s)"
 
-            (
-                cd "$RUN_TMP/server"
-                exec "$JAVA_BIN" "${STAGE_JVM_ARGS[@]}" -jar "$SERVER_JAR" nogui
-            ) <"$FIFO" >"$STAGE_CONSOLE" 2>&1 &
+            python3 -c "$_ISOLATED_SUPERVISOR_PY" --cwd "$RUN_TMP/server" \
+                "$JAVA_BIN" "${STAGE_JVM_ARGS[@]}" -jar "$SERVER_JAR" nogui \
+                <"$FIFO" >"$STAGE_CONSOLE" 2>&1 8>&- 9>&- &
             SRV_PID=$!
+            ACTIVE_CHILD_PID="$SRV_PID"
             exec 3>"$FIFO"
 
             READY=0
@@ -709,7 +883,7 @@ PY
             STOP_START="$(date +%s)"
             while kill -0 "$SRV_PID" 2>/dev/null; do
                 if (( $(date +%s) - STOP_START >= STOP_TIMEOUT_SEC )); then
-                    kill -KILL "$SRV_PID" 2>/dev/null || true
+                    terminate_active_child
                     FAIL_REASON="${FAIL_REASON:-stage ${STAGE_NUM}: server did not stop cleanly within ${STOP_TIMEOUT_SEC}s}"
                     break
                 fi
@@ -717,6 +891,7 @@ PY
             done
             SRV_EXIT=0
             wait "$SRV_PID" 2>/dev/null || SRV_EXIT=$?
+            ACTIVE_CHILD_PID=""
 
             [[ -f "$RUN_TMP/server/logs/latest.log" ]] && cp "$RUN_TMP/server/logs/latest.log" "$STAGE_LATEST"
 
@@ -1039,17 +1214,17 @@ PY
         START_TS="$(date +%s)"
         DRV_RC=0
         if [[ $USE_XVFB -eq 1 ]]; then
-            env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
+            run_isolated env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
                 ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
                 xvfb-run -a -s "-screen 0 1280x720x24" \
                 "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
         elif [[ "$RENDER_MODE" == "gpu" ]]; then
-            env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
+            run_isolated env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
                 ${GPU_DISPLAY:+DISPLAY="$GPU_DISPLAY"} ${GPU_XAUTH:+XAUTHORITY="$GPU_XAUTH"} \
                 ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
                 "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
         else
-            env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
+            run_isolated env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
                 SDL_VIDEO_DRIVER=offscreen ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
                 "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
         fi
@@ -1195,7 +1370,7 @@ PY
 
         START_TS="$(date +%s)"
         FUZZ_RC=0
-        env TMPDIR="$RUN_TMP" "${FUZZ_CMD[@]}" >"$OUT_DIR/fuzz.log" 2>&1 || FUZZ_RC=$?
+        run_isolated env TMPDIR="$RUN_TMP" "${FUZZ_CMD[@]}" >"$OUT_DIR/fuzz.log" 2>&1 || FUZZ_RC=$?
         ELAPSED=$(( $(date +%s) - START_TS ))
 
         python3 - "$OUT_DIR" "$RUN_ID" "$FUZZ_RC" "$ELAPSED" "$CLOT" <<'PY'
@@ -1317,10 +1492,9 @@ PY
         START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
         BENCH_RC=0
         TIMED_OUT=0
-        (
-            cd "$RUN_TMP/bench"
-            exec timeout --signal=TERM --kill-after=10 "${TIMEOUT_SEC}" "${JAVA_CMD[@]}"
-        ) >"$OUT_DIR/stdout.log" 2>"$OUT_DIR/stderr.log" || BENCH_RC=$?
+        run_isolated --cwd "$RUN_TMP/bench" \
+            timeout --signal=TERM --kill-after=10 "${TIMEOUT_SEC}" "${JAVA_CMD[@]}" \
+            >"$OUT_DIR/stdout.log" 2>"$OUT_DIR/stderr.log" || BENCH_RC=$?
         if [[ $BENCH_RC -eq 124 || $BENCH_RC -eq 137 ]]; then
             TIMED_OUT=1
         fi
@@ -1558,11 +1732,11 @@ PY
         if [[ $USE_XVFB -eq 1 ]]; then
             XVFB_W=$(( WIDTH > 1280 ? WIDTH : 1280 ))
             XVFB_H=$(( HEIGHT > 720 ? HEIGHT : 720 ))
-            xvfb-run -a -s "-screen 0 ${XVFB_W}x${XVFB_H}x24" "${MP_CMD[@]}" || RES_RC=$?
+            run_isolated xvfb-run -a -s "-screen 0 ${XVFB_W}x${XVFB_H}x24" "${MP_CMD[@]}" || RES_RC=$?
         elif [[ "$RENDER_MODE" == "gpu" ]]; then
-            env ${GPU_DISPLAY:+DISPLAY="$GPU_DISPLAY"} ${GPU_XAUTH:+XAUTHORITY="$GPU_XAUTH"} "${MP_CMD[@]}" || RES_RC=$?
+            run_isolated env ${GPU_DISPLAY:+DISPLAY="$GPU_DISPLAY"} ${GPU_XAUTH:+XAUTHORITY="$GPU_XAUTH"} "${MP_CMD[@]}" || RES_RC=$?
         else
-            "${MP_CMD[@]}" || RES_RC=$?
+            run_isolated "${MP_CMD[@]}" || RES_RC=$?
         fi
         trigger_background_cleanup
         exit $RES_RC

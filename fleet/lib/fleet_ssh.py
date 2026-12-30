@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 import io
 import os
 import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tarfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -41,6 +45,45 @@ def encode_ps(script: str) -> str:
     return base64.b64encode(full.encode("utf-16-le")).decode("ascii")
 
 
+def _make_pdeathsig_preexec():
+    """Create a child session and request SIGTERM from the Linux kernel if the launcher dies."""
+    parent_pid = os.getpid()
+
+    def _setup() -> None:
+        os.setsid()
+        if sys.platform.startswith("linux"):
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                libc.prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+            except Exception:
+                pass
+            if os.getppid() != parent_pid:
+                os.kill(os.getpid(), signal.SIGTERM)
+
+    return _setup
+
+
+def _terminate_proc_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 5.0
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def run_linux(
     host: HostConfig,
     command: str,
@@ -52,26 +95,38 @@ def run_linux(
         merged_env = os.environ.copy()
         if env:
             merged_env.update(env)
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             ["bash", "-lc", command],
             text=True,
-            capture_output=True,
-            timeout=timeout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=merged_env,
+            preexec_fn=_make_pdeathsig_preexec(),
         )
-        return CmdResult(proc.returncode, proc.stdout, proc.stderr)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return CmdResult(proc.returncode, stdout, stderr)
+        except BaseException:
+            _terminate_proc_group(proc)
+            raise
 
     assert host.ssh_host, f"Missing ssh_host for {host.name}"
     prefix = ""
     if env:
         prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items()) + " "
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         ["ssh", *SSH_BASE_OPTS, host.ssh_host, f"{prefix}bash -lc {shlex.quote(command)}"],
         text=True,
-        capture_output=True,
-        timeout=timeout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        preexec_fn=_make_pdeathsig_preexec(),
     )
-    return CmdResult(proc.returncode, proc.stdout, proc.stderr)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return CmdResult(proc.returncode, stdout, stderr)
+    except BaseException:
+        _terminate_proc_group(proc)
+        raise
 
 
 def run_windows_ps(

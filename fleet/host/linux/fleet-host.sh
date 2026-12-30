@@ -1,0 +1,1575 @@
+#!/usr/bin/env bash
+# Self-contained Linux host worker for marrow-fleet.
+# Supports: doctor | status | server | client | fuzz | unit | prune
+# Includes cross-process flock-based slot queueing so multiple parallel/queued
+# test instances never collide on ports, temp dirs, or GPU slots.
+set -euo pipefail
+
+SCRIPT_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+FLEET_ROOT="${FLEET_ROOT:-$SCRIPT_ROOT}"
+[[ -f "$FLEET_ROOT/host.env" ]] && source "$FLEET_ROOT/host.env"
+
+MARROW_RUNTIME_DIR="${MARROW_RUNTIME_DIR:-$FLEET_ROOT/runtime/0.3.22}"
+PRISM_DIR="${PRISM_DIR:-$FLEET_ROOT/mc-cache/prism}"
+JAVA_BIN="${JAVA_BIN:-$(command -v java || true)}"
+BLOOD_BIN="${BLOOD_BIN:-$HOME/.blood/bin/blood}"
+MAX_CPU_SLOTS="${MAX_CPU_SLOTS:-3}"
+MAX_GPU_SLOTS="${MAX_GPU_SLOTS:-1}"
+QUEUE_TIMEOUT_SEC="${QUEUE_TIMEOUT_SEC:-900}"
+
+MARROW_BIN="${MARROW_BIN:-$MARROW_RUNTIME_DIR/bin/marrow}"
+MARROW_DLL="${MARROW_DLL:-$MARROW_RUNTIME_DIR/lib/libmarrow.so}"
+MARROW_AGENT_JAR="${MARROW_AGENT_JAR:-$MARROW_RUNTIME_DIR/lib/marrow-agent-core.jar}"
+MARROW_BRIDGE_JAR="${MARROW_BRIDGE_JAR:-$MARROW_RUNTIME_DIR/lib/marrow-bridge-core.jar}"
+MARROW_SDK="${MARROW_SDK:-$MARROW_RUNTIME_DIR/sdk}"
+SERVER_JAR="${SERVER_JAR:-$FLEET_ROOT/mc-cache/server/26.4.1/server.jar}"
+
+mkdir -p "$FLEET_ROOT/runs" "$FLEET_ROOT/tmp" "$FLEET_ROOT/locks" "$FLEET_ROOT/logs" "$FLEET_ROOT/cache/clots" "$FLEET_ROOT/cache/jars" "$FLEET_ROOT/cache/configs"
+
+# Allow global --runtime-dir <dir> before OR inside subcommands without mutating host.env.
+apply_runtime_dir() {
+    local rt="$1"
+    [[ -n "$rt" ]] || return 0
+    MARROW_RUNTIME_DIR="$rt"
+    MARROW_BIN="$rt/bin/marrow"
+    MARROW_DLL="$rt/lib/libmarrow.so"
+    MARROW_AGENT_JAR="$rt/lib/marrow-agent-core.jar"
+    MARROW_BRIDGE_JAR="$rt/lib/marrow-bridge-core.jar"
+    MARROW_SDK="$rt/sdk"
+}
+
+if [[ "${1:-}" == "--runtime-dir" ]]; then
+    apply_runtime_dir "$2"
+    shift 2
+fi
+
+CMD="${1:-}"
+shift || true
+
+SLOT_FD=""
+ACTIVE_LOCK_FD=""
+RUN_TMP=""
+
+gen_run_nonce() {
+    od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -d ' \n' || printf '%08x' "$((RANDOM * 65536 + RANDOM))"
+}
+
+claim_run_out_dir() {
+    local rid="$1"
+    if [[ -z "$rid" || "$rid" == */* || "$rid" == "." || "$rid" == ".." ]]; then
+        echo "error: invalid RUN_ID='$rid'" >&2
+        exit 2
+    fi
+    mkdir -p "$FLEET_ROOT/runs"
+    OUT_DIR="$FLEET_ROOT/runs/$rid"
+    if ! mkdir "$OUT_DIR" 2>/dev/null; then
+        echo "error: run directory already exists for RUN_ID='$rid': $OUT_DIR (refusing to mix artifacts)" >&2
+        exit 2
+    fi
+    exec 8>"$OUT_DIR/.active.lock"
+    flock -x 8
+    ACTIVE_LOCK_FD=8
+}
+
+release_locks() {
+    if [[ -n "$RUN_TMP" && -d "$RUN_TMP" ]]; then
+        rm -rf "$RUN_TMP" || true
+    fi
+    if [[ -n "$ACTIVE_LOCK_FD" ]]; then
+        eval "exec ${ACTIVE_LOCK_FD}>&-" 2>/dev/null || true
+    fi
+    if [[ -n "$SLOT_FD" ]]; then
+        eval "exec ${SLOT_FD}>&-" 2>/dev/null || true
+    fi
+}
+trap release_locks EXIT
+
+acquire_slot() {
+    local pool="$1"
+    local max_slots="$2"
+    local timeout_sec="$3"
+    local start_ts
+    start_ts="$(date +%s)"
+    local waited=0
+
+    while true; do
+        local i
+        for ((i = 0; i < max_slots; i++)); do
+            local lock_file="$FLEET_ROOT/locks/${pool}-slot-${i}.lock"
+            exec 9>"$lock_file"
+            if flock -n 9; then
+                SLOT_FD=9
+                printf '%s %s %s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${RUN_ID:-unknown}" >&9
+                echo "[slot] acquired ${pool} slot ${i}/${max_slots} (waited ${waited}s)" >&2
+                return 0
+            fi
+            exec 9>&-
+        done
+        local now_ts
+        now_ts="$(date +%s)"
+        waited=$((now_ts - start_ts))
+        if (( waited >= timeout_sec )); then
+            echo "[slot] timed out after ${waited}s waiting for ${pool} slot (max=${max_slots})" >&2
+            return 1
+        fi
+        if (( waited == 0 || waited % 10 == 0 )); then
+            echo "[slot] queued waiting for ${pool} slot (max=${max_slots}, waited=${waited}s)..." >&2
+        fi
+        sleep 1
+    done
+}
+
+resolve_vk_icd() {
+    local mode="$1"
+    local preferred_list="$2"
+    if [[ "$mode" == "software" ]]; then
+        if [[ -f /usr/share/vulkan/icd.d/lvp_icd.json ]]; then
+            echo "/usr/share/vulkan/icd.d/lvp_icd.json"
+            return 0
+        fi
+    fi
+    if [[ "$mode" == "gpu" ]]; then
+        local gpu_list="${GPU_VK_ICD:-nvidia}"
+        IFS=',' read -r -a cands <<< "$gpu_list"
+        for c in "${cands[@]}"; do
+            local f="/usr/share/vulkan/icd.d/${c}_icd.json"
+            [[ -f "$f" ]] && { echo "$f"; return 0; }
+        done
+    fi
+    IFS=',' read -r -a cands <<< "$preferred_list"
+    for c in "${cands[@]}"; do
+        local f="/usr/share/vulkan/icd.d/${c}_icd.json"
+        if [[ -f "$f" ]]; then
+            case "$c" in
+                radeon) grep -qsx "0x1002" /sys/class/drm/card*/device/vendor 2>/dev/null || continue ;;
+                intel)  grep -qsx "0x8086" /sys/class/drm/card*/device/vendor 2>/dev/null || continue ;;
+            esac
+            echo "$f"
+            return 0
+        fi
+    done
+    [[ -f /usr/share/vulkan/icd.d/lvp_icd.json ]] && echo "/usr/share/vulkan/icd.d/lvp_icd.json" || echo ""
+}
+
+resolve_x11_display() {
+    # Auto-detect an active X11 display socket when DISPLAY is unset and xvfb-run is unavailable.
+    local sock disp auth=""
+    [[ -f "$HOME/.Xauthority" ]] && auth="$HOME/.Xauthority"
+    local cands=()
+    [[ -S /tmp/.X11-unix/X0 ]] && cands+=(/tmp/.X11-unix/X0)
+    for sock in /tmp/.X11-unix/X*; do
+        [[ -S "$sock" && "$sock" != "/tmp/.X11-unix/X0" ]] && cands+=("$sock")
+    done
+    for sock in "${cands[@]}"; do
+        disp=":${sock##*/X}"
+        if command -v xdpyinfo >/dev/null 2>&1; then
+            if env DISPLAY="$disp" ${auth:+XAUTHORITY="$auth"} xdpyinfo >/dev/null 2>&1; then
+                echo "$disp"
+                return 0
+            fi
+        else
+            echo "$disp"
+            return 0
+        fi
+    done
+    return 1
+}
+
+free_tcp_port() {
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
+
+trigger_background_cleanup() {
+    local cleanup_bin="$FLEET_ROOT/bin/fleet-cleanup.sh"
+    if [[ -x "$cleanup_bin" ]]; then
+        "$cleanup_bin" --root "$FLEET_ROOT" --quiet >/dev/null 2>&1 || true
+    fi
+}
+
+# Stage an isolated sibling pair (marrow-agent-core.jar + marrow-bridge-core.jar) inside RUN_TMP
+# whenever --agent-jar or --bridge-jar is overridden so Boot-Class-Path resolves cleanly
+# without ever mutating runtime/<ver>/lib/.
+stage_host_jars() {
+    local ov_agent="$1"
+    local ov_bridge="$2"
+    if [[ -z "$ov_agent" && -z "$ov_bridge" ]]; then
+        EFF_AGENT_JAR="$MARROW_AGENT_JAR"
+        EFF_BRIDGE_JAR="$MARROW_BRIDGE_JAR"
+        return 0
+    fi
+    local src_agent="${ov_agent:-$MARROW_AGENT_JAR}"
+    local src_bridge="${ov_bridge:-$MARROW_BRIDGE_JAR}"
+    [[ -f "$src_agent" ]] || { echo "missing agent jar: $src_agent" >&2; return 1; }
+    [[ -f "$src_bridge" ]] || { echo "missing bridge jar: $src_bridge" >&2; return 1; }
+    mkdir -p "$RUN_TMP/host-jars"
+    cp "$src_agent" "$RUN_TMP/host-jars/marrow-agent-core.jar"
+    cp "$src_bridge" "$RUN_TMP/host-jars/marrow-bridge-core.jar"
+    EFF_AGENT_JAR="$RUN_TMP/host-jars/marrow-agent-core.jar"
+    EFF_BRIDGE_JAR="$RUN_TMP/host-jars/marrow-bridge-core.jar"
+}
+
+stage_mod_configs() {
+    local game_dir="$1"
+    shift || true
+    local spec src dest dst_path
+    for spec in "$@"; do
+        [[ -n "$spec" ]] || continue
+        if [[ "$spec" == *=* ]]; then
+            src="${spec%=*}"
+            dest="${spec##*=}"
+        else
+            src="$spec"
+            dest="$(basename "$spec")"
+        fi
+        dest="${dest#config/}"
+        if [[ -z "$dest" || "$dest" == /* || "$dest" == *".."* ]]; then
+            echo "unsafe --mod-config destination: $dest" >&2
+            return 1
+        fi
+        [[ -f "$src" ]] || { echo "missing --mod-config file: $src" >&2; return 1; }
+        dst_path="$game_dir/config/$dest"
+        mkdir -p "$(dirname "$dst_path")"
+        cp -L "$src" "$dst_path"
+    done
+}
+
+# Build exact MC <ver> classpath (bench jars + bridge + agent + MC 26.4.1 non-native libs + client jar).
+build_mc_classpath() {
+    local prism_dir="$1"
+    local mc_ver="$2"
+    local bridge_jar="$3"
+    local agent_jar="$4"
+    shift 4
+    python3 - "$prism_dir" "$mc_ver" "$bridge_jar" "$agent_jar" "$@" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+prism = Path(sys.argv[1])
+mc_ver = sys.argv[2]
+bridge_jar = sys.argv[3]
+agent_jar = sys.argv[4]
+bench_jars = [x for x in sys.argv[5:] if x]
+
+cp: list[str] = []
+seen: set[str] = set()
+
+def add_path(p: str) -> None:
+    if not p or p in seen:
+        return
+    if os.path.isfile(p):
+        seen.add(p)
+        cp.append(p)
+
+for bj in bench_jars:
+    add_path(bj)
+add_path(bridge_jar)
+add_path(agent_jar)
+
+def maven_rel(coord: str) -> str:
+    parts = coord.split(":")
+    g, a, v = parts[0].replace(".", "/"), parts[1], parts[2]
+    if len(parts) > 3:
+        return f"libraries/{g}/{a}/{v}/{a}-{v}-{parts[3]}.jar"
+    return f"libraries/{g}/{a}/{v}/{a}-{v}.jar"
+
+def rule_ok(rules) -> bool:
+    if not rules:
+        return True
+    allowed = False
+    for r in rules:
+        act = r.get("action", "allow")
+        oc = r.get("os")
+        m = True
+        if oc and oc.get("name"):
+            m = oc["name"] == "linux"
+        if m:
+            allowed = (act == "allow")
+    return allowed
+
+meta_path = prism / f"meta/net.minecraft/{mc_ver}.json"
+if meta_path.is_file():
+    mc_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    docs = [mc_meta]
+    for req in mc_meta.get("requires", []):
+        if req.get("uid") == "org.lwjgl3":
+            lv = req.get("suggests") or req.get("equals")
+            if lv:
+                lp = prism / f"meta/org.lwjgl3/{lv}.json"
+                if lp.is_file():
+                    docs.append(json.loads(lp.read_text(encoding="utf-8")))
+    mj = mc_meta.get("mainJar", {})
+    if mj.get("name"):
+        add_path(str(prism / maven_rel(mj["name"])))
+    for doc in docs:
+        for lib in doc.get("libraries", []):
+            if not rule_ok(lib.get("rules")):
+                continue
+            name = lib.get("name", "")
+            if "natives-" in name.lower():
+                continue
+            art = lib.get("downloads", {}).get("artifact")
+            if art:
+                rel = f"libraries/{art['path']}" if art.get("path") else maven_rel(name)
+                if "natives-" not in rel.lower():
+                    add_path(str(prism / rel))
+else:
+    libs_root = prism / "libraries"
+    if libs_root.is_dir():
+        for p in sorted(libs_root.rglob("*.jar")):
+            if "natives-" not in p.name.lower():
+                add_path(str(p))
+
+print(":".join(cp))
+PY
+}
+
+case "$CMD" in
+    doctor)
+        python3 - "$FLEET_ROOT" "$MARROW_BIN" "$MARROW_DLL" "$MARROW_AGENT_JAR" "$MARROW_BRIDGE_JAR" "$JAVA_BIN" "$SERVER_JAR" "$PRISM_DIR" "$BLOOD_BIN" <<'PY'
+import json, os, shutil, subprocess, sys
+from pathlib import Path
+
+fleet_root, marrow_bin, dll, agent_jar, bridge_jar, java_bin, server_jar, prism_dir, blood_bin = sys.argv[1:10]
+
+def run_ver(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        out = (r.stdout + "\n" + r.stderr).strip().splitlines()
+        return out[0] if out else ""
+    except Exception as e:
+        return f"ERR: {e}"
+
+checks = {
+    "hostname": os.uname().nodename,
+    "os": "linux",
+    "fleet_root": fleet_root,
+    "marrow_bin": {"path": marrow_bin, "exists": os.path.isfile(marrow_bin), "version": run_ver([marrow_bin, "--version"]) if os.path.isfile(marrow_bin) else None},
+    "libmarrow": {"path": dll, "exists": os.path.isfile(dll), "size": os.path.getsize(dll) if os.path.isfile(dll) else 0},
+    "agent_jar": {"path": agent_jar, "exists": os.path.isfile(agent_jar)},
+    "bridge_jar": {"path": bridge_jar, "exists": os.path.isfile(bridge_jar)},
+    "java": {"path": java_bin, "exists": bool(java_bin and os.path.isfile(java_bin)), "version": run_ver([java_bin, "-version"]) if java_bin and os.path.isfile(java_bin) else None},
+    "blood": {"path": blood_bin, "exists": bool(blood_bin and os.path.isfile(blood_bin))},
+    "server_jar": {"path": server_jar, "exists": os.path.isfile(server_jar)},
+    "prism_meta": {"path": os.path.join(prism_dir, "meta/net.minecraft/26.4.1.json"), "exists": os.path.isfile(os.path.join(prism_dir, "meta/net.minecraft/26.4.1.json"))},
+    "disk_free_gb": round(shutil.disk_usage(fleet_root).free / (1024**3), 2),
+}
+checks["ok"] = all([
+    checks["marrow_bin"]["exists"],
+    checks["libmarrow"]["exists"],
+    checks["agent_jar"]["exists"],
+    checks["bridge_jar"]["exists"],
+    checks["java"]["exists"],
+    checks["server_jar"]["exists"],
+    checks["prism_meta"]["exists"],
+])
+print(json.dumps(checks))
+PY
+        ;;
+
+    status)
+        python3 - "$FLEET_ROOT" <<'PY'
+import fcntl, json, os, shutil, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+locks_dir = root / "locks"
+active_slots = []
+if locks_dir.is_dir():
+    for lf in sorted(locks_dir.glob("*-slot-*.lock")):
+        try:
+            fd = os.open(str(lf), os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                active_slots.append({"slot": lf.stem, "info": lf.read_text(errors="replace").strip()})
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+def dir_mb(p: Path) -> float:
+    total = 0
+    if p.is_dir():
+        for dp, _, fns in os.walk(p):
+            for fn in fns:
+                try:
+                    total += os.lstat(os.path.join(dp, fn)).st_size
+                except OSError:
+                    pass
+    return round(total / (1024 * 1024), 2)
+
+runs_dir = root / "runs"
+run_count = len([x for x in runs_dir.iterdir() if x.is_dir()]) if runs_dir.is_dir() else 0
+du = shutil.disk_usage(root)
+print(json.dumps({
+    "hostname": os.uname().nodename,
+    "fleet_root": str(root),
+    "active_slots": active_slots,
+    "run_count": run_count,
+    "runs_mb": dir_mb(runs_dir),
+    "cache_mb": dir_mb(root / "cache"),
+    "mc_cache_mb": dir_mb(root / "mc-cache"),
+    "disk_free_gb": round(du.free / (1024**3), 2),
+}))
+PY
+        ;;
+
+    prune)
+        "$FLEET_ROOT/bin/fleet-cleanup.sh" --root "$FLEET_ROOT" "$@"
+        ;;
+
+    server)
+        RUN_ID=""
+        CLOT=""
+        MC_VERSION="26.4.1"
+        TIMEOUT_SEC="120"
+        SERVER_XMX="2G"
+        LEVEL_TYPE="flat"
+        LEVEL_SEED=""
+        CMD_DELAY_SEC="1"
+        POST_CMD_WAIT_SEC="1"
+        STOP_TIMEOUT_SEC="60"
+        REGEX_LOGS="0"
+        OVERRIDE_AGENT_JAR=""
+        OVERRIDE_BRIDGE_JAR=""
+        PROBE_JARS=()
+        MOD_CONFIGS=()
+        JVM_EXTRA=()
+        EXPECT_LOGS=()
+        FORBID_LOGS=()
+        SERVER_CMDS=()
+        STAGE1_EXPECT_LOGS=()
+        STAGE1_FORBID_LOGS=()
+        RESTART_ENABLED="0"
+        RESTART_CMDS=()
+        RESTART_EXPECT_LOGS=()
+        RESTART_FORBID_LOGS=()
+        RESTART_PHASES_B64=""
+        ACCEPT_EULA="${MARROW_FLEET_ACCEPT_EULA:-0}"
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --run-id) RUN_ID="$2"; shift 2 ;;
+                --runtime-dir) apply_runtime_dir "$2"; shift 2 ;;
+                --clot) CLOT="$2"; shift 2 ;;
+                --client-clot) CLIENT_CLOT="$2"; shift 2 ;;
+                --no-client-clot) NO_CLIENT_CLOT="1"; shift ;;
+                --agent-jar) OVERRIDE_AGENT_JAR="$2"; shift 2 ;;
+                --bridge-jar) OVERRIDE_BRIDGE_JAR="$2"; shift 2 ;;
+                --probe-jar) PROBE_JARS+=("$2"); shift 2 ;;
+                --mod-config) MOD_CONFIGS+=("$2"); shift 2 ;;
+                --mc) MC_VERSION="$2"; shift 2 ;;
+                --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+                --xmx) SERVER_XMX="$2"; shift 2 ;;
+                --level-type) LEVEL_TYPE="$2"; shift 2 ;;
+                --level-seed) LEVEL_SEED="$2"; shift 2 ;;
+                --jvm-arg) JVM_EXTRA+=("$2"); shift 2 ;;
+                --cmd-delay) CMD_DELAY_SEC="$2"; shift 2 ;;
+                --post-cmd-wait) POST_CMD_WAIT_SEC="$2"; shift 2 ;;
+                --stop-timeout) STOP_TIMEOUT_SEC="$2"; shift 2 ;;
+                --regex) REGEX_LOGS="1"; shift ;;
+                --accept-eula) ACCEPT_EULA="1"; shift ;;
+                --expect-log) EXPECT_LOGS+=("$2"); shift 2 ;;
+                --forbid-log) FORBID_LOGS+=("$2"); shift 2 ;;
+                --server-cmd) SERVER_CMDS+=("$2"); shift 2 ;;
+                --stage1-expect-log) STAGE1_EXPECT_LOGS+=("$2"); shift 2 ;;
+                --stage1-forbid-log) STAGE1_FORBID_LOGS+=("$2"); shift 2 ;;
+                --restart) RESTART_ENABLED="1"; shift ;;
+                --restart-cmd) RESTART_ENABLED="1"; RESTART_CMDS+=("$2"); shift 2 ;;
+                --restart-expect-log) RESTART_ENABLED="1"; RESTART_EXPECT_LOGS+=("$2"); shift 2 ;;
+                --restart-forbid-log) RESTART_ENABLED="1"; RESTART_FORBID_LOGS+=("$2"); shift 2 ;;
+                --restart-phases-b64) RESTART_PHASES_B64="$2"; shift 2 ;;
+                --max-slots) MAX_CPU_SLOTS="$2"; shift 2 ;;
+                --queue-timeout) QUEUE_TIMEOUT_SEC="$2"; shift 2 ;;
+                *) echo "unknown server option: $1" >&2; exit 2 ;;
+            esac
+        done
+        if [[ "$ACCEPT_EULA" != "1" && "$ACCEPT_EULA" != "true" ]]; then
+            echo "error: Mojang Minecraft EULA (https://aka.ms/MinecraftEULA) must be explicitly accepted (--accept-eula or MARROW_FLEET_ACCEPT_EULA=1)" >&2
+            exit 2
+        fi
+        RUN_ID="${RUN_ID:-srv-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(gen_run_nonce)}"
+        claim_run_out_dir "$RUN_ID"
+
+        acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+
+        RUN_TMP="$FLEET_ROOT/tmp/$RUN_ID"
+        mkdir -p "$RUN_TMP/server"
+        PORT="$(free_tcp_port)"
+        echo "eula=true" > "$RUN_TMP/server/eula.txt"
+
+        case "$LEVEL_TYPE" in
+            default|normal|minecraft:normal) PROP_LEVEL_TYPE='minecraft\:normal' ;;
+            flat|superflat|minecraft:flat) PROP_LEVEL_TYPE='minecraft\:flat' ;;
+            large_biomes|largeBiomes|minecraft:large_biomes) PROP_LEVEL_TYPE='minecraft\:large_biomes' ;;
+            amplified|minecraft:amplified) PROP_LEVEL_TYPE='minecraft\:amplified' ;;
+            *) PROP_LEVEL_TYPE="${LEVEL_TYPE//:/\\:}" ;;
+        esac
+
+        cat > "$RUN_TMP/server/server.properties" <<EOF
+server-port=$PORT
+online-mode=false
+level-type=$PROP_LEVEL_TYPE
+gamemode=creative
+difficulty=peaceful
+pvp=false
+max-players=4
+view-distance=4
+simulation-distance=4
+spawn-protection=0
+pause-when-empty-seconds=0
+sync-chunk-writes=false
+enable-rcon=false
+enable-query=false
+motd=marrow-fleet $RUN_ID
+EOF
+        if [[ -n "$LEVEL_SEED" ]]; then
+            printf 'level-seed=%s\n' "$LEVEL_SEED" >> "$RUN_TMP/server/server.properties"
+        fi
+        if [[ "$PROP_LEVEL_TYPE" == 'minecraft\:flat' ]]; then
+            printf 'generator-settings={"layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}],"biome":"minecraft:plains"}\n' >> "$RUN_TMP/server/server.properties"
+        fi
+
+        stage_host_jars "$OVERRIDE_AGENT_JAR" "$OVERRIDE_BRIDGE_JAR"
+        if [[ ${#MOD_CONFIGS[@]} -gt 0 ]]; then
+            stage_mod_configs "$RUN_TMP/server" "${MOD_CONFIGS[@]}"
+        fi
+
+        JVM_BASE_ARGS=(
+            -Xms512M "-Xmx${SERVER_XMX}" -Xss8m
+            --enable-native-access=ALL-UNNAMED
+            "-javaagent:${EFF_AGENT_JAR}"
+            -Dmarrow.server=true
+            -Dmarrow.headless=true
+            "-Dmarrow.mc=${MC_VERSION}"
+            "-Dmarrow.dll=${MARROW_DLL}"
+        )
+        for pj in "${PROBE_JARS[@]+"${PROBE_JARS[@]}"}"; do
+            pj="${pj//\{out_dir\}/$OUT_DIR}"
+            JVM_BASE_ARGS+=("-javaagent:${pj}")
+        done
+        for ja in "${JVM_EXTRA[@]+"${JVM_EXTRA[@]}"}"; do
+            JVM_BASE_ARGS+=("${ja//\{out_dir\}/$OUT_DIR}")
+        done
+
+        PHASES_FILE="$RUN_TMP/phases.json"
+        python3 - "$PHASES_FILE" "$RESTART_PHASES_B64" "$RESTART_ENABLED" "$CLOT" \
+            "${SERVER_CMDS[@]+"${SERVER_CMDS[@]}"}" -- \
+            "${STAGE1_EXPECT_LOGS[@]+"${STAGE1_EXPECT_LOGS[@]}"}" -- \
+            "${STAGE1_FORBID_LOGS[@]+"${STAGE1_FORBID_LOGS[@]}"}" -- \
+            "${RESTART_CMDS[@]+"${RESTART_CMDS[@]}"}" -- \
+            "${RESTART_EXPECT_LOGS[@]+"${RESTART_EXPECT_LOGS[@]}"}" -- \
+            "${RESTART_FORBID_LOGS[@]+"${RESTART_FORBID_LOGS[@]}"}" <<'PY'
+import base64, json, sys
+from pathlib import Path
+
+phases_file = Path(sys.argv[1])
+b64 = sys.argv[2]
+restart_enabled = bool(int(sys.argv[3]))
+default_clot = sys.argv[4]
+rest = sys.argv[5:]
+s1 = rest.index("--")
+stage1_cmds = [x for x in rest[:s1] if x]
+rem = rest[s1 + 1:]
+s1e = rem.index("--")
+stage1_exps = [x for x in rem[:s1e] if x]
+rem = rem[s1e + 1:]
+s1f = rem.index("--")
+stage1_forbs = [x for x in rem[:s1f] if x]
+rem = rem[s1f + 1:]
+s2 = rem.index("--")
+r_cmds = [x for x in rem[:s2] if x]
+rem = rem[s2 + 1:]
+s3 = rem.index("--")
+r_exps = [x for x in rem[:s3] if x]
+r_forbs = [x for x in rem[s3 + 1:] if x]
+
+stages = [{"cmds": stage1_cmds, "expect_logs": stage1_exps, "forbid_logs": stage1_forbs, "clot": default_clot}]
+if b64:
+    decoded = json.loads(base64.b64decode(b64).decode("utf-8"))
+    for ph in decoded:
+        st_clot = str(ph["clot"]) if "clot" in ph and ph["clot"] is not None else default_clot
+        stages.append({
+            "cmds": [str(x) for x in (ph.get("cmds") or ph.get("server_cmds") or [])],
+            "expect_logs": [str(x) for x in (ph.get("expect_logs") or [])],
+            "forbid_logs": [str(x) for x in (ph.get("forbid_logs") or [])],
+            "clot": st_clot,
+        })
+if restart_enabled or r_cmds or r_exps or r_forbs:
+    stages.append({"cmds": r_cmds, "expect_logs": r_exps, "forbid_logs": r_forbs, "clot": default_clot})
+
+phases_file.write_text(json.dumps(stages), encoding="utf-8")
+PY
+
+        NUM_STAGES="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$PHASES_FILE")"
+        STAGES_META="$RUN_TMP/stages-meta.jsonl"
+        : > "$STAGES_META"
+
+        OVERALL_READY=1
+        TOTAL_READY_SEC=0
+        FIRST_NONZERO_EXIT=0
+        FIRST_FAIL_REASON=""
+        ABORT_REST=0
+
+        for (( STAGE_NUM = 1; STAGE_NUM <= NUM_STAGES; STAGE_NUM++ )); do
+            STAGE_IDX=$(( STAGE_NUM - 1 ))
+            if [[ "$NUM_STAGES" -gt 1 ]]; then
+                STAGE_CONSOLE_NAME="console-stage${STAGE_NUM}.log"
+                STAGE_LATEST_NAME="latest-stage${STAGE_NUM}.log"
+            else
+                STAGE_CONSOLE_NAME="console.log"
+                STAGE_LATEST_NAME="latest.log"
+            fi
+            STAGE_CONSOLE="$OUT_DIR/$STAGE_CONSOLE_NAME"
+            STAGE_LATEST="$OUT_DIR/$STAGE_LATEST_NAME"
+
+            if [[ "$ABORT_REST" -eq 1 ]]; then
+                python3 - "$STAGES_META" "$STAGE_NUM" "$STAGE_CONSOLE_NAME" "$STAGE_LATEST_NAME" <<'PY'
+import json, sys
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    f.write(json.dumps({
+        "stage": int(sys.argv[2]),
+        "skipped": True,
+        "ready": False,
+        "ready_sec": 0,
+        "exit_code": -1,
+        "fail_reason": "skipped because earlier stage failed",
+        "console_log": sys.argv[3],
+        "latest_log": sys.argv[4],
+    }) + "\n")
+PY
+                continue
+            fi
+
+            STAGE_CLOT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[int(sys.argv[2])].get("clot",""))' "$PHASES_FILE" "$STAGE_IDX")"
+            STAGE_JVM_ARGS=("${JVM_BASE_ARGS[@]}")
+            if [[ -n "$STAGE_CLOT" ]]; then
+                STAGE_JVM_ARGS+=("-Dmarrow.clot=${STAGE_CLOT}")
+            fi
+
+            FIFO="$RUN_TMP/server-stage${STAGE_NUM}.in"
+            rm -f "$FIFO"
+            mkfifo "$FIFO"
+            START_TS="$(date +%s)"
+
+            (
+                cd "$RUN_TMP/server"
+                exec "$JAVA_BIN" "${STAGE_JVM_ARGS[@]}" -jar "$SERVER_JAR" nogui
+            ) <"$FIFO" >"$STAGE_CONSOLE" 2>&1 &
+            SRV_PID=$!
+            exec 3>"$FIFO"
+
+            READY=0
+            FAIL_REASON=""
+            while true; do
+                if grep -qE "Done \([^)]+\)! For help" "$STAGE_CONSOLE" 2>/dev/null; then
+                    READY=1
+                    break
+                fi
+                if ! kill -0 "$SRV_PID" 2>/dev/null; then
+                    FAIL_REASON="stage ${STAGE_NUM}: server exited before Done"
+                    break
+                fi
+                NOW_TS="$(date +%s)"
+                if (( NOW_TS - START_TS >= TIMEOUT_SEC )); then
+                    FAIL_REASON="stage ${STAGE_NUM}: timed out after ${TIMEOUT_SEC}s waiting for Done"
+                    break
+                fi
+                sleep 0.5
+            done
+
+            READY_SEC=$(( $(date +%s) - START_TS ))
+            TOTAL_READY_SEC=$(( TOTAL_READY_SEC + READY_SEC ))
+            if [[ $READY -eq 1 ]]; then
+                STAGE_CMDS_FILE="$RUN_TMP/stage${STAGE_NUM}-cmds.txt"
+                python3 - "$PHASES_FILE" "$STAGE_IDX" "$STAGE_CMDS_FILE" <<'PY'
+import json, sys
+cmds = json.load(open(sys.argv[1]))[int(sys.argv[2])]["cmds"]
+with open(sys.argv[3], "w", encoding="utf-8") as f:
+    for c in cmds:
+        f.write(c.replace("\n", " ") + "\n")
+PY
+                CMD_COUNT=0
+                while IFS= read -r scmd || [[ -n "$scmd" ]]; do
+                    [[ -z "$scmd" ]] && continue
+                    printf '%s\n' "$scmd" >&3
+                    CMD_COUNT=$(( CMD_COUNT + 1 ))
+                    sleep "$CMD_DELAY_SEC"
+                done < "$STAGE_CMDS_FILE"
+                if [[ "$CMD_COUNT" -gt 0 && "$POST_CMD_WAIT_SEC" != "0" ]]; then
+                    sleep "$POST_CMD_WAIT_SEC"
+                fi
+                printf 'stop\n' >&3
+            else
+                kill -TERM "$SRV_PID" 2>/dev/null || true
+            fi
+            exec 3>&-
+
+            STOP_START="$(date +%s)"
+            while kill -0 "$SRV_PID" 2>/dev/null; do
+                if (( $(date +%s) - STOP_START >= STOP_TIMEOUT_SEC )); then
+                    kill -KILL "$SRV_PID" 2>/dev/null || true
+                    FAIL_REASON="${FAIL_REASON:-stage ${STAGE_NUM}: server did not stop cleanly within ${STOP_TIMEOUT_SEC}s}"
+                    break
+                fi
+                sleep 0.5
+            done
+            SRV_EXIT=0
+            wait "$SRV_PID" 2>/dev/null || SRV_EXIT=$?
+
+            [[ -f "$RUN_TMP/server/logs/latest.log" ]] && cp "$RUN_TMP/server/logs/latest.log" "$STAGE_LATEST"
+
+            if [[ $READY -ne 1 ]]; then
+                OVERALL_READY=0
+                ABORT_REST=1
+            fi
+            if [[ $SRV_EXIT -ne 0 ]]; then
+                [[ $FIRST_NONZERO_EXIT -eq 0 ]] && FIRST_NONZERO_EXIT=$SRV_EXIT
+                ABORT_REST=1
+            fi
+            if [[ -n "$FAIL_REASON" && -z "$FIRST_FAIL_REASON" ]]; then
+                FIRST_FAIL_REASON="$FAIL_REASON"
+            fi
+
+            python3 - "$STAGES_META" "$STAGE_NUM" "$READY" "$READY_SEC" "$SRV_EXIT" "$FAIL_REASON" "$STAGE_CONSOLE_NAME" "$STAGE_LATEST_NAME" <<'PY'
+import json, sys
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    f.write(json.dumps({
+        "stage": int(sys.argv[2]),
+        "skipped": False,
+        "ready": bool(int(sys.argv[3])),
+        "ready_sec": int(sys.argv[4]),
+        "exit_code": int(sys.argv[5]),
+        "fail_reason": sys.argv[6],
+        "console_log": sys.argv[7],
+        "latest_log": sys.argv[8],
+    }) + "\n")
+PY
+        done
+
+        python3 - "$OUT_DIR" "$RUN_ID" "$PORT" "$OVERALL_READY" "$TOTAL_READY_SEC" "$FIRST_NONZERO_EXIT" "$FIRST_FAIL_REASON" "$CLOT" "$LEVEL_TYPE" "$LEVEL_SEED" "$REGEX_LOGS" "$PHASES_FILE" "$STAGES_META" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" <<'PY'
+import json, os, re, sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+run_id = sys.argv[2]
+port = int(sys.argv[3])
+overall_ready = bool(int(sys.argv[4]))
+ready_sec = int(sys.argv[5])
+srv_exit = int(sys.argv[6])
+fail_reason = sys.argv[7]
+clot = sys.argv[8]
+level_type = sys.argv[9]
+level_seed = sys.argv[10]
+regex_default = bool(int(sys.argv[11]))
+phases_spec = json.loads(Path(sys.argv[12]).read_text(encoding="utf-8"))
+stages_meta = [json.loads(line) for line in Path(sys.argv[13]).read_text(encoding="utf-8").splitlines() if line.strip()]
+rest = sys.argv[14:]
+sep = rest.index("--")
+expect_pats = [x for x in rest[:sep] if x]
+forbid_pats = [x for x in rest[sep+1:] if x]
+
+num_stages = len(stages_meta)
+
+if num_stages > 1:
+    combined_console_parts = []
+    combined_latest_parts = []
+    for st in stages_meta:
+        sn = st["stage"]
+        cp = out_dir / st["console_log"]
+        lp = out_dir / st["latest_log"]
+        ct = cp.read_text(errors="replace") if cp.exists() else ""
+        lt = lp.read_text(errors="replace") if lp.exists() else ""
+        combined_console_parts.append(f"=== STAGE {sn} ===\n{ct}")
+        combined_latest_parts.append(f"=== STAGE {sn} ===\n{lt}")
+    (out_dir / "console.log").write_text("\n".join(combined_console_parts), encoding="utf-8")
+    (out_dir / "latest.log").write_text("\n".join(combined_latest_parts), encoding="utf-8")
+
+console_text = (out_dir / "console.log").read_text(errors="replace") if (out_dir / "console.log").exists() else ""
+latest_text = (out_dir / "latest.log").read_text(errors="replace") if (out_dir / "latest.log").exists() else ""
+combined = console_text + "\n" + latest_text
+
+
+def match_pattern(pat: str, text: str, force_literal: bool = False) -> tuple[bool, str | None]:
+    if not force_literal and (regex_default or pat.startswith("re:")):
+        raw = pat[3:] if pat.startswith("re:") else pat
+        try:
+            return (re.search(raw, text) is not None), None
+        except re.error as exc:
+            return False, f"invalid regex '{pat}': {exc}"
+    return (pat in text), None
+
+
+errors = []
+stages_out = []
+for idx, st in enumerate(stages_meta):
+    sn = st["stage"]
+    prefix = f"stage {sn}: " if num_stages > 1 else ""
+    st_errors = []
+    if st.get("fail_reason"):
+        fr = st["fail_reason"]
+        st_errors.append(fr)
+        errors.append(fr)
+    if not st.get("skipped"):
+        if not st.get("ready"):
+            msg = f"{prefix}server never reached ready state"
+            st_errors.append(msg)
+            errors.append(msg)
+        if st.get("exit_code", 0) != 0:
+            msg = f"{prefix}non-zero exit code: {st['exit_code']}"
+            st_errors.append(msg)
+            errors.append(msg)
+    cp = out_dir / st["console_log"]
+    lp = out_dir / st["latest_log"]
+    st_text = (cp.read_text(errors="replace") if cp.exists() else "") + "\n" + (lp.read_text(errors="replace") if lp.exists() else "")
+    spec = phases_spec[idx] if idx < len(phases_spec) else {}
+    for pat in spec.get("forbid_logs", []):
+        matched, err = match_pattern(pat, st_text)
+        if err:
+            st_errors.append(err)
+            errors.append(err)
+        elif matched:
+            msg = f"stage {sn}: forbidden log matched: {pat}"
+            st_errors.append(msg)
+            errors.append(msg)
+    for pat in spec.get("expect_logs", []):
+        matched, err = match_pattern(pat, st_text)
+        if err:
+            st_errors.append(err)
+            errors.append(err)
+        elif not matched:
+            msg = f"stage {sn}: expected log missing: {pat}"
+            st_errors.append(msg)
+            errors.append(msg)
+    stages_out.append({
+        "stage": sn,
+        "clot": spec.get("clot", ""),
+        "ready": st["ready"],
+        "ready_sec": st["ready_sec"],
+        "exit_code": st["exit_code"],
+        "skipped": st.get("skipped", False),
+        "console_log": st["console_log"],
+        "latest_log": st["latest_log"],
+        "errors": st_errors,
+    })
+
+default_forbid = ["TRAP_", "FATAL", "Minecraft Crash Report", "UnsatisfiedLinkError"]
+for pat in default_forbid:
+    if pat in combined:
+        errors.append(f"forbidden log matched: {pat}")
+
+for pat in forbid_pats:
+    matched, err = match_pattern(pat, combined)
+    if err:
+        errors.append(err)
+    elif matched:
+        errors.append(f"forbidden log matched: {pat}")
+
+for pat in expect_pats:
+    matched, err = match_pattern(pat, combined)
+    if err:
+        errors.append(err)
+    elif not matched:
+        errors.append(f"expected log missing: {pat}")
+
+result = {
+    "ok": len(errors) == 0,
+    "kind": "server",
+    "host": os.uname().nodename,
+    "os": "linux",
+    "run_id": run_id,
+    "port": port,
+    "clot": clot,
+    "level_type": level_type,
+    "level_seed": level_seed or None,
+    "ready": overall_ready,
+    "ready_sec": ready_sec,
+    "exit_code": srv_exit,
+    "errors": errors,
+    "out_dir": str(out_dir),
+}
+if num_stages > 1:
+    result["stages"] = stages_out
+    result["restart_clot"] = stages_out[1]["clot"]
+    result["stage_clots"] = [s["clot"] for s in stages_out]
+(out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+print(json.dumps(result))
+sys.exit(0 if result["ok"] else 1)
+PY
+        RES_RC=$?
+        trigger_background_cleanup
+        exit $RES_RC
+        ;;
+
+    client)
+        RUN_ID=""
+        CLOT=""
+        SCENARIO=""
+        MC_VERSION="26.4.1"
+        TIMEOUT_SEC="180"
+        RENDER_MODE="auto"
+        REGEX_LOGS="0"
+        OVERRIDE_AGENT_JAR=""
+        OVERRIDE_BRIDGE_JAR=""
+        PROBE_JARS=()
+        MOD_CONFIGS=()
+        JVM_EXTRA=()
+        EXPECT_LOGS=()
+        FORBID_LOGS=()
+        EXPECT_SHOTS=()
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --run-id) RUN_ID="$2"; shift 2 ;;
+                --runtime-dir) apply_runtime_dir "$2"; shift 2 ;;
+                --clot) CLOT="$2"; shift 2 ;;
+                --client-clot) CLIENT_CLOT="$2"; shift 2 ;;
+                --no-client-clot) NO_CLIENT_CLOT="1"; shift ;;
+                --agent-jar) OVERRIDE_AGENT_JAR="$2"; shift 2 ;;
+                --bridge-jar) OVERRIDE_BRIDGE_JAR="$2"; shift 2 ;;
+                --probe-jar) PROBE_JARS+=("$2"); shift 2 ;;
+                --mod-config) MOD_CONFIGS+=("$2"); shift 2 ;;
+                --scenario) SCENARIO="$2"; shift 2 ;;
+                --mc) MC_VERSION="$2"; shift 2 ;;
+                --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+                --render) RENDER_MODE="$2"; shift 2 ;;
+                --jvm-arg) JVM_EXTRA+=("$2"); shift 2 ;;
+                --regex) REGEX_LOGS="1"; shift ;;
+                --accept-eula) ACCEPT_EULA="1"; shift ;;
+                --expect-log) EXPECT_LOGS+=("$2"); shift 2 ;;
+                --forbid-log) FORBID_LOGS+=("$2"); shift 2 ;;
+                --expect-shot) EXPECT_SHOTS+=("$2"); shift 2 ;;
+                --max-cpu-slots) MAX_CPU_SLOTS="$2"; shift 2 ;;
+                --max-gpu-slots) MAX_GPU_SLOTS="$2"; shift 2 ;;
+                --queue-timeout) QUEUE_TIMEOUT_SEC="$2"; shift 2 ;;
+                *) echo "unknown client option: $1" >&2; exit 2 ;;
+            esac
+        done
+        [[ -n "$SCENARIO" && -f "$SCENARIO" ]] || { echo "missing --scenario $SCENARIO" >&2; exit 2; }
+        RUN_ID="${RUN_ID:-cli-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(gen_run_nonce)}"
+        claim_run_out_dir "$RUN_ID"
+
+        # GPU/hardware rendering uses the gpu slot pool; software/lavapipe uses cpu pool if desired
+        if [[ "$RENDER_MODE" == "software" ]]; then
+            acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+        else
+            acquire_slot "gpu" "$MAX_GPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+        fi
+
+        RUN_TMP="$FLEET_ROOT/tmp/$RUN_ID"
+        mkdir -p "$RUN_TMP"
+        AGENT_PORT="$(free_tcp_port)"
+        ICD="$(resolve_vk_icd "$RENDER_MODE" "${DEFAULT_VK_ICD:-radeon,intel,lvp}")"
+
+        EFFECTIVE_JAVA="$JAVA_BIN"
+        if [[ ${#JVM_EXTRA[@]} -gt 0 || ${#PROBE_JARS[@]} -gt 0 || ${#MOD_CONFIGS[@]} -gt 0 ]]; then
+            EFFECTIVE_JAVA="$RUN_TMP/java-wrap.sh"
+            {
+                echo "#!/usr/bin/env bash"
+                if [[ ${#MOD_CONFIGS[@]} -gt 0 ]]; then
+                    echo 'GD=""; prev=""'
+                    echo 'for arg in "$@"; do'
+                    echo '  if [[ "$prev" == "--gameDir" ]]; then GD="$arg"; break; fi'
+                    echo '  prev="$arg"'
+                    echo 'done'
+                    echo 'if [[ -n "$GD" ]]; then'
+                    for mc in "${MOD_CONFIGS[@]}"; do
+                        if [[ "$mc" == *=* ]]; then
+                            mc_src="${mc%=*}"
+                            mc_dest="${mc##*=}"
+                        else
+                            mc_src="$mc"
+                            mc_dest="$(basename "$mc")"
+                        fi
+                        mc_dest="${mc_dest#config/}"
+                        printf '  mkdir -p "$(dirname "$GD/config/"%q)" && cp -L %q "$GD/config/"%q\n' "$mc_dest" "$mc_src" "$mc_dest"
+                    done
+                    echo 'fi'
+                fi
+                printf 'exec %q' "$JAVA_BIN"
+                for pj in "${PROBE_JARS[@]+"${PROBE_JARS[@]}"}"; do
+                    pj="${pj//\{out_dir\}/$OUT_DIR}"
+                    printf ' %q' "-javaagent:${pj}"
+                done
+                for ja in "${JVM_EXTRA[@]+"${JVM_EXTRA[@]}"}"; do
+                    printf ' %q' "${ja//\{out_dir\}/$OUT_DIR}"
+                done
+                echo ' "$@"'
+            } > "$EFFECTIVE_JAVA"
+            chmod +x "$EFFECTIVE_JAVA"
+        fi
+
+        stage_host_jars "$OVERRIDE_AGENT_JAR" "$OVERRIDE_BRIDGE_JAR"
+
+        DRIVER=(
+            "$MARROW_BIN" mc-driver
+            --mc "$MC_VERSION"
+            --java "$EFFECTIVE_JAVA"
+            --prism "$PRISM_DIR"
+            --dll "$MARROW_DLL"
+            --agent-jar "$EFF_AGENT_JAR"
+            --agent-port "$AGENT_PORT"
+            --scenario "$SCENARIO"
+            --out-dir "$OUT_DIR"
+            --strict-logs
+            --keep-gamedir
+            --timeout-sec "$TIMEOUT_SEC"
+        )
+        [[ -n "$CLOT" ]] && DRIVER+=(--clot "$CLOT")
+
+        USE_XVFB=0
+        GPU_DISPLAY="${DISPLAY:-}"
+        GPU_XAUTH="${XAUTHORITY:-}"
+        if [[ "$RENDER_MODE" == "gpu" ]]; then
+            DRIVER+=(--no-headless)
+            if [[ -z "$GPU_DISPLAY" ]]; then
+                if command -v xvfb-run >/dev/null 2>&1; then
+                    USE_XVFB=1
+                elif DETECTED_DISP="$(resolve_x11_display)"; then
+                    GPU_DISPLAY="$DETECTED_DISP"
+                    [[ -z "$GPU_XAUTH" && -f "$HOME/.Xauthority" ]] && GPU_XAUTH="$HOME/.Xauthority"
+                    echo "[gpu] auto-detected active X11 DISPLAY=$GPU_DISPLAY" >&2
+                fi
+            fi
+        else
+            DRIVER+=(--headless)
+        fi
+
+        START_TS="$(date +%s)"
+        DRV_RC=0
+        if [[ $USE_XVFB -eq 1 ]]; then
+            env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
+                ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
+                xvfb-run -a -s "-screen 0 1280x720x24" \
+                "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
+        elif [[ "$RENDER_MODE" == "gpu" ]]; then
+            env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
+                ${GPU_DISPLAY:+DISPLAY="$GPU_DISPLAY"} ${GPU_XAUTH:+XAUTHORITY="$GPU_XAUTH"} \
+                ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
+                "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
+        else
+            env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
+                SDL_VIDEO_DRIVER=offscreen ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
+                "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
+        fi
+        ELAPSED=$(( $(date +%s) - START_TS ))
+
+        # Harvest kept gamedir latest.log and stdout.log into OUT_DIR before RUN_TMP cleanup
+        if [[ ! -f "$OUT_DIR/latest.log" ]]; then
+            FOUND_LATEST="$(find "$RUN_TMP" -maxdepth 5 -type f -name "latest.log" 2>/dev/null | head -n1 || true)"
+            [[ -n "$FOUND_LATEST" ]] && cp "$FOUND_LATEST" "$OUT_DIR/latest.log" || true
+        fi
+        if [[ ! -f "$OUT_DIR/stdout.log" ]]; then
+            FOUND_STDOUT="$(find "$RUN_TMP" -maxdepth 5 -type f -name "stdout.log" 2>/dev/null | head -n1 || true)"
+            [[ -n "$FOUND_STDOUT" ]] && cp "$FOUND_STDOUT" "$OUT_DIR/stdout.log" || true
+        fi
+
+        python3 - "$OUT_DIR" "$RUN_ID" "$DRV_RC" "$ELAPSED" "$RENDER_MODE" "$ICD" "$CLOT" "$REGEX_LOGS" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" -- "${EXPECT_SHOTS[@]+"${EXPECT_SHOTS[@]}"}" <<'PY'
+import json, os, re, sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+run_id = sys.argv[2]
+drv_rc = int(sys.argv[3])
+elapsed = int(sys.argv[4])
+render_mode = sys.argv[5]
+vk_icd = sys.argv[6]
+clot = sys.argv[7]
+regex_default = bool(int(sys.argv[8]))
+rest = sys.argv[9:]
+sep1 = rest.index("--")
+expect_logs = [x for x in rest[:sep1] if x]
+rest2 = rest[sep1 + 1:]
+sep2 = rest2.index("--")
+forbid_logs = [x for x in rest2[:sep2] if x]
+expect_shots = [x for x in rest2[sep2 + 1:] if x]
+
+log_parts = []
+for fn in ("driver.log", "latest.log", "stdout.log"):
+    p = out_dir / fn
+    if p.exists():
+        log_parts.append(p.read_text(errors="replace"))
+combined_logs = "\n".join(log_parts)
+
+report = None
+if (out_dir / "report.json").exists():
+    try:
+        report = json.loads((out_dir / "report.json").read_text(errors="replace"))
+    except Exception:
+        report = None
+
+shots = sorted(p.name for p in out_dir.glob("*.png") if p.stat().st_size > 0)
+errors = []
+if drv_rc != 0:
+    errors.append(f"mc-driver exited with code {drv_rc}")
+
+
+def match_pattern(pat: str, text: str) -> tuple[bool, str | None]:
+    if regex_default or pat.startswith("re:"):
+        raw = pat[3:] if pat.startswith("re:") else pat
+        try:
+            return (re.search(raw, text) is not None), None
+        except re.error as exc:
+            return False, f"invalid regex '{pat}': {exc}"
+    return (pat in text), None
+
+
+for pat in forbid_logs:
+    matched, err = match_pattern(pat, combined_logs)
+    if err:
+        errors.append(err)
+    elif matched:
+        errors.append(f"forbidden log matched: {pat}")
+
+for pat in expect_logs:
+    matched, err = match_pattern(pat, combined_logs)
+    if err:
+        errors.append(err)
+    elif not matched:
+        errors.append(f"expected log missing: {pat}")
+
+for shot in expect_shots:
+    p = out_dir / shot
+    if not p.is_file() or p.stat().st_size == 0:
+        errors.append(f"expected screenshot missing or empty: {shot}")
+
+result = {
+    "ok": len(errors) == 0,
+    "kind": "client",
+    "host": os.uname().nodename,
+    "os": "linux",
+    "run_id": run_id,
+    "clot": clot,
+    "render_mode": render_mode,
+    "vk_icd": vk_icd,
+    "elapsed_sec": elapsed,
+    "exit_code": drv_rc,
+    "screenshots": shots,
+    "report_present": report is not None,
+    "latest_log_present": (out_dir / "latest.log").is_file(),
+    "errors": errors,
+    "out_dir": str(out_dir),
+}
+(out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+print(json.dumps(result))
+sys.exit(0 if result["ok"] else 1)
+PY
+        RES_RC=$?
+        trigger_background_cleanup
+        exit $RES_RC
+        ;;
+
+    fuzz)
+        RUN_ID=""
+        CLOT=""
+        RUNS="40"
+        STEPS="40"
+        FAULT_RATE="0.1"
+        SEED=""
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --run-id) RUN_ID="$2"; shift 2 ;;
+                --runtime-dir) apply_runtime_dir "$2"; shift 2 ;;
+                --clot) CLOT="$2"; shift 2 ;;
+                --runs) RUNS="$2"; shift 2 ;;
+                --steps) STEPS="$2"; shift 2 ;;
+                --fault-rate) FAULT_RATE="$2"; shift 2 ;;
+                --seed) SEED="$2"; shift 2 ;;
+                --max-slots) MAX_CPU_SLOTS="$2"; shift 2 ;;
+                --queue-timeout) QUEUE_TIMEOUT_SEC="$2"; shift 2 ;;
+                *) echo "unknown fuzz option: $1" >&2; exit 2 ;;
+            esac
+        done
+        [[ -n "$CLOT" && -f "$CLOT" ]] || { echo "missing --clot $CLOT" >&2; exit 2; }
+        RUN_ID="${RUN_ID:-fuzz-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(gen_run_nonce)}"
+        claim_run_out_dir "$RUN_ID"
+
+        acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+        RUN_TMP="$FLEET_ROOT/tmp/$RUN_ID"
+        mkdir -p "$RUN_TMP"
+
+        FUZZ_CMD=("$MARROW_BIN" fuzz --clot "$CLOT" --dll "$MARROW_DLL" --runs "$RUNS" --steps "$STEPS" --fault-rate "$FAULT_RATE")
+        [[ -n "$SEED" ]] && FUZZ_CMD+=(--seed "$SEED")
+
+        START_TS="$(date +%s)"
+        FUZZ_RC=0
+        env TMPDIR="$RUN_TMP" "${FUZZ_CMD[@]}" >"$OUT_DIR/fuzz.log" 2>&1 || FUZZ_RC=$?
+        ELAPSED=$(( $(date +%s) - START_TS ))
+
+        python3 - "$OUT_DIR" "$RUN_ID" "$FUZZ_RC" "$ELAPSED" "$CLOT" <<'PY'
+import json, os, sys
+from pathlib import Path
+out_dir, run_id, rc, elapsed, clot = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+result = {
+    "ok": rc == 0,
+    "kind": "fuzz",
+    "host": os.uname().nodename,
+    "os": "linux",
+    "run_id": run_id,
+    "clot": clot,
+    "elapsed_sec": elapsed,
+    "exit_code": rc,
+    "errors": [] if rc == 0 else [f"marrow fuzz exited with code {rc}"],
+    "out_dir": str(out_dir),
+}
+(out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+print(json.dumps(result))
+sys.exit(0 if result["ok"] else 1)
+PY
+        RES_RC=$?
+        trigger_background_cleanup
+        exit $RES_RC
+        ;;
+
+    bench|java)
+        RUN_ID=""
+        CLOT=""
+        MC_VERSION="26.4.1"
+        TIMEOUT_SEC="180"
+        SERVER_XMX="2G"
+        MAIN_CLASS=""
+        USE_AGENT="1"
+        REGEX_LOGS="0"
+        OVERRIDE_AGENT_JAR=""
+        OVERRIDE_BRIDGE_JAR=""
+        PROBE_JARS=()
+        MOD_CONFIGS=()
+        BENCH_JARS=()
+        BENCH_ARGS=()
+        JVM_EXTRA=()
+        EXPECT_LOGS=()
+        FORBID_LOGS=()
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --run-id) RUN_ID="$2"; shift 2 ;;
+                --runtime-dir) apply_runtime_dir "$2"; shift 2 ;;
+                --clot) CLOT="$2"; shift 2 ;;
+                --client-clot) CLIENT_CLOT="$2"; shift 2 ;;
+                --no-client-clot) NO_CLIENT_CLOT="1"; shift ;;
+                --agent-jar) OVERRIDE_AGENT_JAR="$2"; shift 2 ;;
+                --bridge-jar) OVERRIDE_BRIDGE_JAR="$2"; shift 2 ;;
+                --probe-jar) PROBE_JARS+=("$2"); shift 2 ;;
+                --mod-config) MOD_CONFIGS+=("$2"); shift 2 ;;
+                --bench-jar) BENCH_JARS+=("$2"); shift 2 ;;
+                --main-class) MAIN_CLASS="$2"; shift 2 ;;
+                --bench-arg) BENCH_ARGS+=("$2"); shift 2 ;;
+                --no-agent) USE_AGENT="0"; shift ;;
+                --mc) MC_VERSION="$2"; shift 2 ;;
+                --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+                --xmx) SERVER_XMX="$2"; shift 2 ;;
+                --jvm-arg) JVM_EXTRA+=("$2"); shift 2 ;;
+                --regex) REGEX_LOGS="1"; shift ;;
+                --accept-eula) ACCEPT_EULA="1"; shift ;;
+                --expect-log) EXPECT_LOGS+=("$2"); shift 2 ;;
+                --forbid-log) FORBID_LOGS+=("$2"); shift 2 ;;
+                --max-slots) MAX_CPU_SLOTS="$2"; shift 2 ;;
+                --queue-timeout) QUEUE_TIMEOUT_SEC="$2"; shift 2 ;;
+                *) echo "unknown bench option: $1" >&2; exit 2 ;;
+            esac
+        done
+        if [[ -z "$MAIN_CLASS" && ${#BENCH_JARS[@]} -eq 0 ]]; then
+            echo "bench requires --main-class <fqcn> or --bench-jar <jar>" >&2
+            exit 2
+        fi
+        RUN_ID="${RUN_ID:-bench-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(gen_run_nonce)}"
+        claim_run_out_dir "$RUN_ID"
+
+        acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+        RUN_TMP="$FLEET_ROOT/tmp/$RUN_ID"
+        mkdir -p "$RUN_TMP/bench"
+
+        stage_host_jars "$OVERRIDE_AGENT_JAR" "$OVERRIDE_BRIDGE_JAR"
+        if [[ ${#MOD_CONFIGS[@]} -gt 0 ]]; then
+            stage_mod_configs "$RUN_TMP/bench" "${MOD_CONFIGS[@]}"
+        fi
+        CP="$(build_mc_classpath "$PRISM_DIR" "$MC_VERSION" "$EFF_BRIDGE_JAR" "$EFF_AGENT_JAR" "${BENCH_JARS[@]+"${BENCH_JARS[@]}"}")"
+
+        JAVA_CMD=("$JAVA_BIN" -Xms512M "-Xmx${SERVER_XMX}" -Xss8m --enable-native-access=ALL-UNNAMED)
+        if [[ "$USE_AGENT" == "1" ]]; then
+            JAVA_CMD+=(
+                "-javaagent:${EFF_AGENT_JAR}"
+                -Dmarrow.server=true
+                -Dmarrow.headless=true
+                "-Dmarrow.mc=${MC_VERSION}"
+                "-Dmarrow.dll=${MARROW_DLL}"
+            )
+            [[ -n "$CLOT" ]] && JAVA_CMD+=("-Dmarrow.clot=${CLOT}")
+        fi
+        for pj in "${PROBE_JARS[@]+"${PROBE_JARS[@]}"}"; do
+            pj="${pj//\{out_dir\}/$OUT_DIR}"
+            JAVA_CMD+=("-javaagent:${pj}")
+        done
+        for ja in "${JVM_EXTRA[@]+"${JVM_EXTRA[@]}"}"; do
+            JAVA_CMD+=("${ja//\{out_dir\}/$OUT_DIR}")
+        done
+        if [[ -n "$MAIN_CLASS" ]]; then
+            JAVA_CMD+=(-cp "$CP" "$MAIN_CLASS")
+        else
+            JAVA_CMD+=(-jar "${BENCH_JARS[0]}")
+        fi
+        for ba in "${BENCH_ARGS[@]+"${BENCH_ARGS[@]}"}"; do
+            JAVA_CMD+=("$ba")
+        done
+
+        START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
+        BENCH_RC=0
+        TIMED_OUT=0
+        (
+            cd "$RUN_TMP/bench"
+            exec timeout --signal=TERM --kill-after=10 "${TIMEOUT_SEC}" "${JAVA_CMD[@]}"
+        ) >"$OUT_DIR/stdout.log" 2>"$OUT_DIR/stderr.log" || BENCH_RC=$?
+        if [[ $BENCH_RC -eq 124 || $BENCH_RC -eq 137 ]]; then
+            TIMED_OUT=1
+        fi
+        END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
+        ELAPSED_MS=$((END_MS - START_MS))
+
+        python3 - "$OUT_DIR" "$RUN_ID" "$BENCH_RC" "$TIMED_OUT" "$ELAPSED_MS" "$MAIN_CLASS" "$EFF_AGENT_JAR" "$EFF_BRIDGE_JAR" "$REGEX_LOGS" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" <<'PY'
+import json, os, re, sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+run_id = sys.argv[2]
+rc = int(sys.argv[3])
+timed_out = bool(int(sys.argv[4]))
+elapsed_ms = int(sys.argv[5])
+main_class = sys.argv[6]
+agent_jar = sys.argv[7]
+bridge_jar = sys.argv[8]
+regex_default = bool(int(sys.argv[9]))
+rest = sys.argv[10:]
+sep = rest.index("--")
+expect_pats = [x for x in rest[:sep] if x]
+forbid_pats = [x for x in rest[sep + 1:] if x]
+
+stdout_text = (out_dir / "stdout.log").read_text(errors="replace") if (out_dir / "stdout.log").exists() else ""
+stderr_text = (out_dir / "stderr.log").read_text(errors="replace") if (out_dir / "stderr.log").exists() else ""
+combined = stdout_text + "\n" + stderr_text
+
+errors = []
+if timed_out:
+    errors.append(f"bench timed out (rc={rc})")
+elif rc != 0:
+    errors.append(f"bench exited with code {rc}")
+
+
+def match_pattern(pat: str, text: str) -> tuple[bool, str | None]:
+    if regex_default or pat.startswith("re:"):
+        raw = pat[3:] if pat.startswith("re:") else pat
+        try:
+            return (re.search(raw, text) is not None), None
+        except re.error as exc:
+            return False, f"invalid regex '{pat}': {exc}"
+    return (pat in text), None
+
+
+for pat in forbid_pats:
+    matched, err = match_pattern(pat, combined)
+    if err:
+        errors.append(err)
+    elif matched:
+        errors.append(f"forbidden log matched: {pat}")
+
+for pat in expect_pats:
+    matched, err = match_pattern(pat, combined)
+    if err:
+        errors.append(err)
+    elif not matched:
+        errors.append(f"expected log missing: {pat}")
+
+result = {
+    "ok": len(errors) == 0,
+    "kind": "bench",
+    "host": os.uname().nodename,
+    "os": "linux",
+    "run_id": run_id,
+    "main_class": main_class or None,
+    "agent_jar": agent_jar,
+    "bridge_jar": bridge_jar,
+    "elapsed_ms": elapsed_ms,
+    "exit_code": rc,
+    "timed_out": timed_out,
+    "errors": errors,
+    "out_dir": str(out_dir),
+}
+(out_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+print(json.dumps(result))
+sys.exit(0 if result["ok"] else 1)
+PY
+        RES_RC=$?
+        trigger_background_cleanup
+        exit $RES_RC
+        ;;
+
+    multiplayer)
+        RUN_ID=""
+        CLOT=""
+        CLIENT_CLOT=""
+        NO_CLIENT_CLOT="0"
+        MC_VERSION="26.4.1"
+        TIMEOUT_SEC="180"
+        STOP_TIMEOUT_SEC="60"
+        RENDER_MODE="auto"
+        WIDTH="640"
+        HEIGHT="360"
+        SERVER_XMX="1536M"
+        CLIENT_XMX="1536M"
+        LEVEL_TYPE="flat"
+        LEVEL_SEED=""
+        CMD_DELAY_SEC="1.0"
+        POST_CMD_WAIT_SEC="1.0"
+        OP_CLIENTS="0"
+        VANILLA_SERVER="0"
+        ACCEPT_EULA="${MARROW_FLEET_ACCEPT_EULA:-0}"
+        REGEX_LOGS="0"
+        OVERRIDE_AGENT_JAR=""
+        OVERRIDE_BRIDGE_JAR=""
+        MP_CLIENTS=()
+        SERVER_CMDS=()
+        PROBE_JARS=()
+        MOD_CONFIGS=()
+        JVM_EXTRA=()
+        EXPECT_LOGS=()
+        FORBID_LOGS=()
+        SERVER_EXPECT_LOGS=()
+        SERVER_FORBID_LOGS=()
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --run-id) RUN_ID="$2"; shift 2 ;;
+                --runtime-dir) apply_runtime_dir "$2"; shift 2 ;;
+                --clot) CLOT="$2"; shift 2 ;;
+                --client-clot) CLIENT_CLOT="$2"; shift 2 ;;
+                --no-client-clot) NO_CLIENT_CLOT="1"; shift ;;
+                --agent-jar) OVERRIDE_AGENT_JAR="$2"; shift 2 ;;
+                --bridge-jar) OVERRIDE_BRIDGE_JAR="$2"; shift 2 ;;
+                --probe-jar) PROBE_JARS+=("$2"); shift 2 ;;
+                --mod-config) MOD_CONFIGS+=("$2"); shift 2 ;;
+                --mc) MC_VERSION="$2"; shift 2 ;;
+                --render) RENDER_MODE="$2"; shift 2 ;;
+                --width) WIDTH="$2"; shift 2 ;;
+                --height) HEIGHT="$2"; shift 2 ;;
+                --server-xmx) SERVER_XMX="$2"; shift 2 ;;
+                --client-xmx) CLIENT_XMX="$2"; shift 2 ;;
+                --level-type) LEVEL_TYPE="$2"; shift 2 ;;
+                --level-seed) LEVEL_SEED="$2"; shift 2 ;;
+                --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+                --stop-timeout) STOP_TIMEOUT_SEC="$2"; shift 2 ;;
+                --cmd-delay) CMD_DELAY_SEC="$2"; shift 2 ;;
+                --post-cmd-wait) POST_CMD_WAIT_SEC="$2"; shift 2 ;;
+                --op-clients) OP_CLIENTS="1"; shift ;;
+                --vanilla-server|--no-agent) VANILLA_SERVER="1"; shift ;;
+                --accept-eula) ACCEPT_EULA="1"; shift ;;
+                --regex) REGEX_LOGS="1"; shift ;;
+                --client) MP_CLIENTS+=("$2"); shift 2 ;;
+                --server-cmd) SERVER_CMDS+=("$2"); shift 2 ;;
+                --jvm-arg) JVM_EXTRA+=("$2"); shift 2 ;;
+                --expect-log) EXPECT_LOGS+=("$2"); shift 2 ;;
+                --forbid-log) FORBID_LOGS+=("$2"); shift 2 ;;
+                --server-expect-log) SERVER_EXPECT_LOGS+=("$2"); shift 2 ;;
+                --server-forbid-log) SERVER_FORBID_LOGS+=("$2"); shift 2 ;;
+                --max-cpu-slots) MAX_CPU_SLOTS="$2"; shift 2 ;;
+                --max-gpu-slots) MAX_GPU_SLOTS="$2"; shift 2 ;;
+                --queue-timeout) QUEUE_TIMEOUT_SEC="$2"; shift 2 ;;
+                *) echo "unknown multiplayer option: $1" >&2; exit 2 ;;
+            esac
+        done
+        [[ ${#MP_CLIENTS[@]} -gt 0 ]] || { echo "multiplayer requires at least one --client NAME=SCENARIO" >&2; exit 2; }
+        if [[ "$ACCEPT_EULA" != "1" && "$ACCEPT_EULA" != "true" ]]; then
+            echo "error: Mojang Minecraft EULA (https://aka.ms/MinecraftEULA) must be explicitly accepted (--accept-eula or MARROW_FLEET_ACCEPT_EULA=1)" >&2
+            exit 2
+        fi
+        RUN_ID="${RUN_ID:-mp-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(gen_run_nonce)}"
+        claim_run_out_dir "$RUN_ID"
+
+        if [[ "$RENDER_MODE" == "software" ]]; then
+            acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+        else
+            acquire_slot "gpu" "$MAX_GPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+        fi
+
+        RUN_TMP="$FLEET_ROOT/tmp/$RUN_ID"
+        mkdir -p "$RUN_TMP"
+        ICD="$(resolve_vk_icd "$RENDER_MODE" "${DEFAULT_VK_ICD:-radeon,intel,lvp}")"
+        MP_AGENT="${OVERRIDE_AGENT_JAR:-$MARROW_AGENT_JAR}"
+        MP_BRIDGE="${OVERRIDE_BRIDGE_JAR:-$MARROW_BRIDGE_JAR}"
+
+        MP_CMD=(
+            python3 "$FLEET_ROOT/bin/fleet-mp.py"
+            --run-id "$RUN_ID"
+            --out-dir "$OUT_DIR"
+            --tmp-dir "$RUN_TMP"
+            --prism-dir "$PRISM_DIR"
+            --server-jar "$SERVER_JAR"
+            --dll "$MARROW_DLL"
+            --agent-jar "$MP_AGENT"
+            --bridge-jar "$MP_BRIDGE"
+            --java-bin "$JAVA_BIN"
+            --mc "$MC_VERSION"
+            --width "$WIDTH"
+            --height "$HEIGHT"
+            --server-xmx "$SERVER_XMX"
+            --client-xmx "$CLIENT_XMX"
+            --level-type "$LEVEL_TYPE"
+            --timeout "$TIMEOUT_SEC"
+            --stop-timeout "$STOP_TIMEOUT_SEC"
+            --cmd-delay "$CMD_DELAY_SEC"
+            --post-cmd-wait "$POST_CMD_WAIT_SEC"
+        )
+        [[ -n "$CLOT" ]] && MP_CMD+=(--clot "$CLOT")
+        [[ -n "$CLIENT_CLOT" ]] && MP_CMD+=(--client-clot "$CLIENT_CLOT")
+        [[ "$NO_CLIENT_CLOT" == "1" ]] && MP_CMD+=(--no-client-clot)
+        [[ -n "$ICD" ]] && MP_CMD+=(--vk-icd "$ICD")
+        [[ -n "$LEVEL_SEED" ]] && MP_CMD+=(--level-seed "$LEVEL_SEED")
+        [[ "$OP_CLIENTS" == "1" ]] && MP_CMD+=(--op-clients)
+        [[ "$VANILLA_SERVER" == "1" ]] && MP_CMD+=(--vanilla-server)
+        [[ "$ACCEPT_EULA" == "1" || "$ACCEPT_EULA" == "true" ]] && MP_CMD+=(--accept-eula)
+        [[ "$REGEX_LOGS" == "1" ]] && MP_CMD+=(--regex)
+        for mc in "${MP_CLIENTS[@]}"; do MP_CMD+=(--client "$mc"); done
+        for sc in "${SERVER_CMDS[@]+"${SERVER_CMDS[@]}"}"; do MP_CMD+=(--server-cmd "$sc"); done
+        for pj in "${PROBE_JARS[@]+"${PROBE_JARS[@]}"}"; do MP_CMD+=(--probe-jar "$pj"); done
+        for mcfg in "${MOD_CONFIGS[@]+"${MOD_CONFIGS[@]}"}"; do MP_CMD+=(--mod-config "$mcfg"); done
+        for ja in "${JVM_EXTRA[@]+"${JVM_EXTRA[@]}"}"; do MP_CMD+=(--jvm-arg "$ja"); done
+        for p in "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}"; do MP_CMD+=(--expect-log "$p"); done
+        for p in "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}"; do MP_CMD+=(--forbid-log "$p"); done
+        for p in "${SERVER_EXPECT_LOGS[@]+"${SERVER_EXPECT_LOGS[@]}"}"; do MP_CMD+=(--server-expect-log "$p"); done
+        for p in "${SERVER_FORBID_LOGS[@]+"${SERVER_FORBID_LOGS[@]}"}"; do MP_CMD+=(--server-forbid-log "$p"); done
+
+        USE_XVFB=0
+        GPU_DISPLAY="${DISPLAY:-}"
+        GPU_XAUTH="${XAUTHORITY:-}"
+        if [[ "$RENDER_MODE" == "gpu" ]]; then
+            MP_CMD+=(--no-headless)
+            if [[ -z "$GPU_DISPLAY" ]]; then
+                if command -v xvfb-run >/dev/null 2>&1; then
+                    USE_XVFB=1
+                elif DETECTED_DISP="$(resolve_x11_display)"; then
+                    GPU_DISPLAY="$DETECTED_DISP"
+                    [[ -z "$GPU_XAUTH" && -f "$HOME/.Xauthority" ]] && GPU_XAUTH="$HOME/.Xauthority"
+                    echo "[gpu] auto-detected active X11 DISPLAY=$GPU_DISPLAY" >&2
+                fi
+            fi
+        fi
+
+        RES_RC=0
+        if [[ $USE_XVFB -eq 1 ]]; then
+            XVFB_W=$(( WIDTH > 1280 ? WIDTH : 1280 ))
+            XVFB_H=$(( HEIGHT > 720 ? HEIGHT : 720 ))
+            xvfb-run -a -s "-screen 0 ${XVFB_W}x${XVFB_H}x24" "${MP_CMD[@]}" || RES_RC=$?
+        elif [[ "$RENDER_MODE" == "gpu" ]]; then
+            env ${GPU_DISPLAY:+DISPLAY="$GPU_DISPLAY"} ${GPU_XAUTH:+XAUTHORITY="$GPU_XAUTH"} "${MP_CMD[@]}" || RES_RC=$?
+        else
+            "${MP_CMD[@]}" || RES_RC=$?
+        fi
+        trigger_background_cleanup
+        exit $RES_RC
+        ;;
+
+    *)
+        echo "usage: fleet-host.sh <doctor|status|server|client|multiplayer|fuzz|bench|prune> [args...]" >&2
+        exit 2
+        ;;
+esac

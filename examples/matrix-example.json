@@ -1,0 +1,45 @@
+{
+  "schedule": "parallel",
+  "max_concurrency": 4,
+  "rounds": 1,
+  "interleave": "abba",
+  "jobs": [
+    {
+      "name": "server-restart-persistence",
+      "hosts": ["local"],
+      "kind": "server",
+      "level_type": "flat",
+      "server_cmds": [
+        "forceload add 0 0",
+        "setblock 0 -60 0 minecraft:barrel{CustomName:'\"persist_check\"'}",
+        "save-all flush"
+      ],
+      "restart_cmds": [
+        "data get block 0 -60 0 CustomName"
+      ],
+      "restart_expect_logs": ["persist_check"]
+    },
+    {
+      "name": "client-render-smoke",
+      "hosts": ["local"],
+      "kind": "client",
+      "render": "auto",
+      "scenario": "scenarios/render-smoke.json.txt",
+      "expect_shots": ["01_spawn.png", "02_sunset.png"]
+    },
+    {
+      "name": "mp-two-client-smoke",
+      "hosts": ["local"],
+      "kind": "multiplayer",
+      "vanilla_server": true,
+      "clients": [
+        {"name": "PlayerA", "scenario": "scenarios/multiplayer-two-client/player-a.json"},
+        {"name": "PlayerB", "scenario": "scenarios/multiplayer-two-client/player-b.json"}
+      ],
+      "server_expect_logs": [
+        "PlayerA joined the game",
+        "PlayerB joined the game"
+      ]
+    }
+  ]
+}

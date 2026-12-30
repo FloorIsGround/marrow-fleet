@@ -1,0 +1,20 @@
+{
+  "name": "player-a",
+  "op": true,
+  "expect_shots": ["a_join1.png", "a_rejoin.png"],
+  "steps": [
+    {"type": "wait", "frames": 5},
+    {"type": "assert_state", "path": "in_world", "equals": true},
+    {"type": "barrier", "name": "both_joined"},
+    {"type": "server_cmd", "text": "tp PlayerA 0.5 -60 0.5 0 20"},
+    {"type": "wait", "frames": 5},
+    {"type": "screenshot", "file": "a_join1.png"},
+    {"type": "barrier", "name": "before_rejoin"},
+    {"type": "disconnect"},
+    {"type": "reconnect"},
+    {"type": "wait", "frames": 5},
+    {"type": "assert_state", "path": "in_world", "equals": true},
+    {"type": "screenshot", "file": "a_rejoin.png"},
+    {"type": "barrier", "name": "done"}
+  ]
+}

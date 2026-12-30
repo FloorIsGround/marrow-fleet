@@ -1,0 +1,14 @@
+{
+  "name": "player-b",
+  "op": false,
+  "expect_shots": ["b_watching.png"],
+  "steps": [
+    {"type": "wait", "frames": 5},
+    {"type": "assert_state", "path": "in_world", "equals": true},
+    {"type": "barrier", "name": "both_joined"},
+    {"type": "wait", "frames": 5},
+    {"type": "screenshot", "file": "b_watching.png"},
+    {"type": "barrier", "name": "before_rejoin"},
+    {"type": "barrier", "name": "done"}
+  ]
+}

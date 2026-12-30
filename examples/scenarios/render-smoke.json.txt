@@ -1,0 +1,39 @@
+{
+  "id": "fleet_render_smoke",
+  "mc_versions": ["26.4.1"],
+  "timeout_ms": 90000,
+  "strict_input": true,
+  "strict_logs": true,
+  "allow_log_patterns": [
+    "Failed to fetch user properties",
+    "Failed to fetch Realms feature flags",
+    "MinecraftClientHttpException"
+  ],
+  "world": {
+    "name": "marrow_fleet_smoke",
+    "preset": "superflat",
+    "mode": "creative",
+    "cheats": true,
+    "time": "noon",
+    "weather": "clear",
+    "difficulty": "peaceful"
+  },
+  "steps": [
+    {"type": "cmd", "text": "/tp @p 0.5 -60 0.5 0 25"},
+    {"type": "wait", "ticks": 20},
+    {"type": "screenshot", "save": "01_spawn.png", "non_blank": true},
+    {"type": "cmd", "text": "/time set 12500"},
+    {"type": "wait", "ticks": 15},
+    {"type": "screenshot", "save": "02_sunset.png", "non_blank": true}
+  ],
+  "assertions": [
+    {"type": "ring_counters", "dropped_commands": 0},
+    {
+      "type": "logs_absent",
+      "patterns": [
+        "TRAP_",
+        "CMD_EXEC_FAIL"
+      ]
+    }
+  ]
+}

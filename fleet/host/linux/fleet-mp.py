@@ -1,0 +1,1049 @@
+#!/usr/bin/env python3
+"""Drive independent headless Marrow clients against one local Minecraft server.
+
+Pass --client NAME=PATH once per player. NAME is the Minecraft username.
+PATH contains JSON with a steps array and optional name (label), op (bool),
+expect_logs, forbid_logs and expect_shots (arrays of strings). Each step has
+a type and the following fields, with optional fields in brackets:
+
+  barrier         name [parties] [timeout_ms]   (defaults to all clients)
+  server_cmd      text [wait_ms] [expect_log] [timeout_ms]
+  player_cmd      text                         (include the leading slash)
+  act             action (Marrow action object), or key [action="tap"]
+  wait            frames | state_eq | idle | ms [timeout_ms]
+  click_menu_slot slot or index [button="left"]
+  assert_state    path (dot-separated) equals [timeout_ms]
+  screenshot      file (relative .png)
+  state           [save_as="state.json"]
+  logs_contains   pattern [target="client" or "server"]
+  logs_absent     pattern [target="client" or "server"]
+  disconnect      [timeout_ms]                 (alias quit)
+  reconnect       [timeout_ms]                 (alias rejoin)
+
+Other types are forwarded directly to /act. Remote cmd and ticks are rejected.
+state_eq uses Marrow's {"field": ..., "value": ...} or {"fieldName": ...}.
+Use assert_state for nested fields. Patterns are literal unless prefixed with
+re: or --regex is set. Client log flags apply to each client separately.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
+import hashlib
+import http.client
+import io
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+from time import monotonic, sleep
+import uuid
+import zipfile
+import zlib
+
+
+FORBIDDEN = ("TRAP_", "FATAL", "Minecraft Crash Report", "UnsatisfiedLinkError")
+OPTIONS = """pauseOnLostFocus:false
+enableVsync:false
+maxFps:45
+soundCategory_master:0.0
+soundCategory_music:0.0
+narrator:0
+skipMultiplayerWarning:true
+onboardAccessibility:false
+tutorialStep:none
+renderDistance:4
+guiScale:2
+fboEnable:true
+inactivityFpsLimit:"minimized"
+"""
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog="""On-disk entity checks (exact namespaced entity ID, including passengers):
+  assert_unsaved_entity  entity [player] [check_root_vehicle] [check_entities] [where] [flush]
+  assert_saved_entity    entity [player] [check_root_vehicle] [check_entities] [where] [flush]
+
+The player defaults to the current client. A named player requires a saved .dat
+file. Use null or "" to scan only entity regions. Both check flags default to
+true. Set where to any (default), root_vehicle or entities to choose which
+counts must be zero (unsaved) or positive (saved). Set flush to true to run
+save-all flush and wait for "Saved the game" before reading (default false).
+""")
+    parser.add_argument("--run-id", required=True)
+    for flag in ("out-dir", "tmp-dir", "prism-dir", "server-jar", "dll", "agent-jar", "bridge-jar"):
+        parser.add_argument("--" + flag, required=True, type=Path)
+    parser.add_argument("--java-bin", required=True)
+    parser.add_argument("--mc", default="26.4.1")
+    parser.add_argument("--clot")
+    parser.add_argument("--client-clot")
+    parser.add_argument("--no-client-clot", action="store_true")
+    parser.add_argument("--vk-icd")
+    parser.add_argument("--width", type=int, default=640)
+    parser.add_argument("--height", type=int, default=360)
+    parser.add_argument("--server-xmx", default="1536M")
+    parser.add_argument("--client-xmx", default="1536M")
+    parser.add_argument("--level-type", default="flat")
+    parser.add_argument("--level-seed")
+    parser.add_argument("--timeout", type=float, default=180)
+    parser.add_argument("--stop-timeout", type=float, default=60)
+    parser.add_argument("--cmd-delay", type=float, default=1)
+    parser.add_argument("--post-cmd-wait", type=float, default=1)
+    parser.add_argument("--op-clients", action="store_true")
+    parser.add_argument("--vanilla-server", action="store_true")
+    parser.add_argument("--accept-eula", action="store_true")
+    parser.add_argument("--no-headless", action="store_true")
+    parser.add_argument("--regex", action="store_true")
+    parser.add_argument("--client", action="append", required=True, metavar="NAME=SCENARIO")
+    for flag in ("server-cmd", "probe-jar", "jvm-arg", "mod-config", "expect-log", "forbid-log",
+                 "server-expect-log", "server-forbid-log"):
+        parser.add_argument("--" + flag, action="append", default=[])
+    # Fleet also passes JVM flags as separate arguments starting with '-'.
+    argv = iter(sys.argv[1:])
+    args = parser.parse_args(["--jvm-arg=" + next(argv, "") if x == "--jvm-arg" else x for x in argv])
+    for key in ("out_dir", "tmp_dir", "prism_dir", "server_jar", "dll", "agent_jar", "bridge_jar"):
+        setattr(args, key, getattr(args, key).expanduser().absolute())
+    if "/" in args.java_bin:
+        args.java_bin = os.path.abspath(os.path.expanduser(args.java_bin))
+    if args.clot:
+        args.clot = os.path.abspath(os.path.expanduser(args.clot))
+    return args
+
+
+def save(path, value):
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def offline_uuid(name):
+    digest = hashlib.md5(("OfflinePlayer:" + name).encode("utf-8"), usedforsecurity=False).digest()
+    return uuid.UUID(bytes=digest, version=3)
+
+
+def read_nbt(data):
+    """Decode one named, big-endian NBT root compound."""
+    stream = io.BytesIO(data)
+
+    def take(size):
+        raw = stream.read(size)
+        if len(raw) != size:
+            raise ValueError("truncated NBT")
+        return raw
+
+    def number(fmt):
+        return struct.unpack(">" + fmt, take(struct.calcsize(">" + fmt)))[0]
+
+    def length():
+        count = number("i")
+        if count < 0:
+            raise ValueError("negative NBT length")
+        return count
+
+    def string():
+        # Java's modified UTF-8 encodes NUL in two bytes and supplementary
+        # characters as pairs of UTF-16 surrogates. Accept ordinary UTF-8 too.
+        raw = take(number("H"))
+        try:
+            return raw.decode()
+        except UnicodeDecodeError:
+            text = raw.replace(b"\xc0\x80", b"\0").decode("utf-8", "surrogatepass")
+            return text.encode("utf-16-be", "surrogatepass").decode("utf-16-be", "surrogatepass")
+
+    def payload(tag):
+        if 1 <= tag <= 6:
+            return number("bhiqfd"[tag - 1])
+        if tag == 7:
+            return take(length())
+        if tag == 8:
+            return string()
+        if tag == 9:
+            item, count = number("B"), length()
+            if item > 12 or (item == 0 and count):
+                raise ValueError("invalid NBT list type")
+            return [payload(item) for _ in range(count)]
+        if tag == 10:
+            result = {}
+            while child := number("B"):
+                name = string()
+                result[name] = payload(child)
+            return result
+        if tag in (11, 12):
+            count = length()
+            fmt, size = ("i", 4) if tag == 11 else ("q", 8)
+            return struct.unpack(f">{count}{fmt}", take(count * size))
+        raise ValueError("invalid NBT tag")
+
+    if number("B") != 10:
+        raise ValueError("expected NBT root compound")
+    string()  # Root name
+    result = payload(10)
+    if stream.read(1):
+        raise ValueError("trailing NBT data")
+    return result
+
+
+def entity_chunks(path):
+    """Read allocated chunks in one Anvil entity region, failing on incomplete scans."""
+    with path.open("rb") as region:
+        locations = region.read(4096)
+        if len(locations) != 4096 or len(region.read(4096)) != 4096:
+            raise ValueError("truncated region header")
+        for (entry,) in struct.iter_unpack(">I", locations):
+            if not entry:
+                continue
+            sector, count = entry >> 8, entry & 255
+            if sector < 2 or not count:
+                raise ValueError("invalid region location")
+            region.seek(sector * 4096)
+            length, compression = struct.unpack(">IB", region.read(5))
+            if not 1 < length <= count * 4096 - 4:
+                raise ValueError("invalid chunk length")
+            data = region.read(length - 1)
+            if len(data) != length - 1:
+                raise ValueError("truncated chunk")
+            if compression in (1, 2):
+                data = zlib.decompress(data, wbits=31 if compression == 1 else 15)
+            elif compression != 3:
+                raise ValueError("unsupported chunk compression")
+            yield read_nbt(data)
+
+
+def count_entities(entities, target):
+    if not isinstance(entities, list):
+        raise ValueError("expected entity list")
+    matches = 0
+    for entity in entities:
+        if not isinstance(entity, dict) or not isinstance(entity.get("id"), str):
+            raise ValueError("invalid saved entity")
+        matches += entity["id"] == target
+        if "Passengers" in entity:
+            matches += count_entities(entity["Passengers"], target)
+    return matches
+
+
+def scan_entities(world, result, check_root_vehicle, check_entities):
+    target, player = result["entity"], result["player"]
+    if player:
+        filename = f"{offline_uuid(player)}.dat"
+        for folder in ("players/data", "playerdata"):
+            path = world / folder / filename
+            if path.is_file():
+                break
+        else:
+            result["playerdata_found"] = False
+            raise AssertionError("playerdata missing on disk, run save-all flush first")
+        result["playerdata_found"] = True
+        if check_root_vehicle:
+            data = read_nbt(zlib.decompress(path.read_bytes(), wbits=31))
+            result["root_vehicle_present"] = "RootVehicle" in data
+            if "RootVehicle" in data:
+                vehicle = data["RootVehicle"]
+                if not isinstance(vehicle, dict):
+                    raise ValueError("invalid RootVehicle")
+                result["root_vehicle_matches"] = count_entities([vehicle.get("Entity")], target)
+
+    if check_entities:
+        # Fail on unreadable directories instead of silently skipping a dimension.
+        def fail(error):
+            raise error
+
+        for folder, _, files in os.walk(world, onerror=fail):
+            if Path(folder).name != "entities":
+                continue
+            for name in files:
+                if name.endswith(".mca"):
+                    for chunk in entity_chunks(Path(folder) / name):
+                        result["entity_region_matches"] += count_entities(chunk.get("Entities"), target)
+                        result["chunks_scanned"] += 1
+                    result["mca_files_scanned"] += 1
+    result["total_matches"] = result["root_vehicle_matches"] + result["entity_region_matches"]
+
+
+def read_log(path, offset=0):
+    if not path.is_file():
+        return ""
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        return stream.read().decode("utf-8", errors="replace")
+
+
+def relative(name):
+    if not name or Path(name).is_absolute() or any(p in ("", ".", "..") for p in name.split("/")):
+        raise ValueError(f"unsafe relative path: {name!r}")
+    return Path(name)
+
+
+def stage_configs(specs, root):
+    for spec in specs:
+        src, _, dest = spec.partition("=")
+        src = Path(src).expanduser()
+        if src.is_symlink() or not src.is_file():
+            raise ValueError(f"expected regular mod config file: {src}")
+        target = root / "config" / relative(dest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, target)
+
+
+def linux_library(lib):
+    rules = lib.get("rules", [])
+    allowed = not rules
+    for rule in rules:
+        platform = rule.get("os", {})
+        if (platform.get("name", "linux") in ("linux", "linux-x86_64")
+                and platform.get("arch", "x86_64") in ("x86_64", "amd64", "x64")
+                and not any(rule.get("features", {}).values())):
+            allowed = rule.get("action") == "allow"
+    return allowed and not re.search(
+        r"windows|osx|macos|arm64|aarch_?64|riscv64|linux-arm|linux-x86(?!_64)", lib["name"], re.I)
+
+
+def prism_libraries(prism, mc):
+    def jar(coord):
+        group, artifact, version, *classifier = coord.split(":")
+        filename = "-".join([artifact, version, *classifier]) + ".jar"
+        path = prism / "libraries" / group.replace(".", "/") / artifact / version / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"missing Prism library: {path}")
+        return path
+
+    meta = json.loads((prism / f"meta/net.minecraft/{mc}.json").read_bytes())
+    docs = [meta]
+    for req in meta.get("requires", []):
+        if req["uid"] == "org.lwjgl3":
+            version = req.get("suggests") or req["equals"]
+            docs.append(json.loads((prism / f"meta/org.lwjgl3/{version}.json").read_bytes()))
+    jars = dict.fromkeys(jar(lib["name"]) for doc in docs for lib in doc["libraries"] if linux_library(lib))
+    jars[jar(meta["mainJar"]["name"])] = None
+    return meta["mainClass"], meta["assetIndex"]["id"], list(jars)
+
+
+def extract_natives(jars, target):
+    target.mkdir()
+    for jar in jars:
+        if "native" not in jar.name or "linux" not in jar.name:
+            continue
+        with zipfile.ZipFile(jar) as archive:
+            for entry in archive.infolist():
+                path = PurePosixPath(entry.filename)
+                if (path.suffix != ".so" or path.is_absolute() or ".." in path.parts
+                        or "\\" in entry.filename or entry.is_dir()
+                        or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)):
+                    continue
+                with archive.open(entry) as source, (target / path.name).open("wb") as dest:
+                    shutil.copyfileobj(source, dest)
+
+
+def properties(args, port):
+    level = {"default": "normal", "superflat": "flat", "largeBiomes": "large_biomes"}.get(
+        args.level_type, args.level_type)
+    if level in ("normal", "flat", "large_biomes", "amplified"):
+        level = "minecraft:" + level
+    level = level.replace(":", r"\:")
+    for value in (level, args.run_id, args.level_seed or ""):
+        if any(c in value for c in "\r\n") or value.endswith("\\"):
+            raise ValueError("invalid server property value")
+    flat_gen = (
+        'generator-settings={"layers":[{"block":"minecraft:bedrock","height":1},'
+        '{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}],'
+        '"biome":"minecraft:plains"}\n'
+        if level == r"minecraft\:flat"
+        else ""
+    )
+    return f"""server-ip=127.0.0.1
+server-port={port}
+online-mode=false
+white-list=false
+level-type={level}
+gamemode=creative
+difficulty=peaceful
+pvp=false
+max-players=8
+view-distance=4
+simulation-distance=4
+spawn-protection=0
+pause-when-empty-seconds=0
+sync-chunk-writes=false
+enable-rcon=false
+enable-query=false
+motd=marrow-fleet {args.run_id}
+""" + flat_gen + (f"level-seed={args.level_seed}\n" if args.level_seed else "")
+
+
+def seconds(value):
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"invalid duration: {value}")
+    return value
+
+
+def remaining(deadline, what):
+    duration = deadline - monotonic()
+    if duration <= 0:
+        raise TimeoutError(f"timed out waiting for {what}")
+    return duration
+
+
+def reap(proc, deadline, errors):
+    try:
+        return proc.wait(timeout=max(0, deadline - monotonic()))
+    except subprocess.TimeoutExpired:
+        errors.append(f"shutdown timed out for PID {proc.pid}")
+        proc.kill()
+        return proc.wait()
+
+
+class Session:
+    def __init__(self, args):
+        self.args = args
+        self.start = monotonic()
+        self.root = args.tmp_dir / "server"
+        self.out = args.out_dir / "server"
+        self.console = self.out / "console.log"
+        self.server = None
+        self.interrupted = None
+        self.clients = []
+        self.cancelled = threading.Event()
+        self.barriers = {}
+        self.barrier_lock = threading.Lock()
+        self.command_lock = threading.RLock()
+        self.errors = []
+        self.server_clot = args.clot or ""
+        if args.no_client_clot:
+            self.client_clot = ""
+        elif args.client_clot is not None:
+            self.client_clot = args.client_clot
+        else:
+            self.client_clot = self.server_clot
+        self.status = dict(ready=False, ready_sec=None, exit_code=None)
+        self.result = dict(ok=False, kind="multiplayer", host=socket.gethostname(), os="linux",
+                           run_id=args.run_id, port=None, clot=self.server_clot,
+                           server_clot=self.server_clot, client_clot=self.client_clot,
+                           server_vanilla=bool(args.vanilla_server),
+                           server=self.status, clients={}, errors=self.errors, out_dir=str(args.out_dir))
+
+    def abort(self):
+        self.cancelled.set()
+        with self.barrier_lock:
+            for barrier in self.barriers.values():
+                barrier.abort()
+
+    def interrupt(self, signum, _frame):
+        # A signal can arrive while Event.wait holds its own lock.
+        self.interrupted = signal.Signals(signum).name
+
+    def check(self):
+        if self.interrupted:
+            raise RuntimeError(f"received {self.interrupted}")
+        if self.cancelled.is_set():
+            raise RuntimeError("session cancelled")
+        if self.server is not None and self.server.poll() is not None:
+            raise RuntimeError(f"server exited unexpectedly ({self.server.returncode})")
+
+    def pause(self, duration):
+        deadline = monotonic() + seconds(duration)
+        while True:
+            self.check()
+            delay = deadline - monotonic()
+            if delay <= 0:
+                return
+            self.cancelled.wait(min(.25, delay))
+
+    def until(self, condition, deadline, what):
+        while True:
+            self.check()
+            if condition():
+                return
+            self.pause(min(.1, remaining(deadline, what)))
+
+    def barrier(self, name, parties, timeout):
+        if not name or not 1 <= parties <= len(self.clients):
+            raise ValueError(f"invalid barrier {name!r} with {parties} parties")
+        with self.barrier_lock:
+            self.check()
+            barrier = self.barriers.setdefault(name, threading.Barrier(parties))
+            if barrier.parties != parties:
+                raise ValueError(f"conflicting parties for barrier {name!r}")
+        try:
+            barrier.wait(timeout)
+        except threading.BrokenBarrierError:
+            raise RuntimeError(f"barrier {name!r} aborted or timed out") from None
+
+    def matches(self, pattern, text):
+        if pattern.startswith("re:"):
+            return re.search(pattern[3:], text) is not None
+        return re.search(pattern, text) is not None if self.args.regex else pattern in text
+
+    def check_logs(self, logs, expected, forbidden, errors):
+        if re.search(r'\btrap_count\b"?\s*[:=]\s*[1-9]\d*', logs):
+            errors.append("nonzero trap_count in logs")
+        for pattern in FORBIDDEN:
+            if pattern in logs:
+                errors.append(f"forbidden log matched: {pattern}")
+        for pattern in forbidden:
+            if self.matches(pattern, logs):
+                errors.append(f"forbidden log matched: {pattern}")
+        for pattern in expected:
+            if not self.matches(pattern, logs):
+                errors.append(f"expected log missing: {pattern}")
+
+    def command(self, text, delay, expected=None, timeout=10):
+        if "\n" in text or "\r" in text or not text.strip():
+            raise ValueError("expected a single server command")
+        with self.command_lock:
+            self.check()
+            # Match only output produced after this command, even for repeated 'list'.
+            offset = self.console.stat().st_size
+            self.server.stdin.write(text.lstrip("/") + "\n")
+            self.server.stdin.flush()
+            if expected is not None:
+                self.until(lambda: self.matches(expected, read_log(self.console, offset)),
+                           monotonic() + timeout, f"server command {text!r} log {expected!r}")
+            self.pause(delay)
+
+    def prepare(self):
+        args = self.args
+        for delay in (args.timeout, args.stop_timeout, args.cmd_delay, args.post_cmd_wait):
+            seconds(delay)
+        if len(args.client) > 8:
+            raise ValueError("server supports up to eight clients")
+        names = set()
+        for spec in args.client:
+            name, _, path = spec.partition("=")
+            if not re.fullmatch("[A-Za-z0-9_]{1,16}", name) or name.lower() in names or not path:
+                raise ValueError(f"invalid or duplicate client: {spec}")
+            names.add(name.lower())
+            client = Client(self, name, json.loads(Path(path).expanduser().read_bytes()))
+            self.clients.append(client)
+            self.result["clients"][name] = client.report
+
+        if args.vanilla_server and self.server_clot:
+            raise ValueError("--vanilla-server cannot be combined with server --clot")
+        env_eula = os.environ.get("MARROW_FLEET_ACCEPT_EULA", "").strip().lower() in {"1", "true", "yes"}
+        if not (args.accept_eula or env_eula):
+            raise ValueError(
+                "Mojang Minecraft EULA (https://aka.ms/MinecraftEULA) must be explicitly accepted "
+                "(--accept-eula or MARROW_FLEET_ACCEPT_EULA=1)"
+            )
+        self.main, self.asset_index, self.jars = prism_libraries(args.prism_dir, args.mc)
+        host = args.tmp_dir / "host-jars"
+        host.mkdir()
+        agent = host / "marrow-agent-core.jar"
+        shutil.copyfile(args.agent_jar, agent)
+        shutil.copyfile(args.bridge_jar, host / "marrow-bridge-core.jar")
+        self.common_jvm = ["--enable-native-access=ALL-UNNAMED"]
+        for probe in args.probe_jar:
+            path, sep, opts = probe.partition("=")
+            self.common_jvm.append(f"-javaagent:{Path(path).expanduser().absolute()}{sep}{opts}")
+        self.common_jvm.extend(args.jvm_arg)
+        self.common_jvm = [s.replace("{out_dir}", str(args.out_dir)) for s in self.common_jvm]
+        self.marrow_jvm = [f"-javaagent:{agent}", f"-Dmarrow.mc={args.mc}", f"-Dmarrow.dll={args.dll}"]
+        self.jvm = [*self.marrow_jvm, *self.common_jvm]
+        self.root.mkdir()
+        self.out.mkdir()
+        stage_configs(args.mod_config, self.root)
+        for client in self.clients:
+            client.prepare()
+
+    def start_server(self):
+        args = self.args
+        self.check()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = self.result["port"] = sock.getsockname()[1]
+        (self.root / "eula.txt").write_text("eula=true\n")
+        (self.root / "server.properties").write_text(properties(args, self.port))
+        if args.vanilla_server:
+            cmd = [args.java_bin, "-Xms512M", "-Xmx" + args.server_xmx, "-Xss8m",
+                   *self.common_jvm, "-jar", str(args.server_jar), "nogui"]
+        else:
+            srv_clot = [f"-Dmarrow.clot={self.server_clot}"] if self.server_clot else []
+            cmd = [args.java_bin, "-Xms512M", "-Xmx" + args.server_xmx, "-Xss8m",
+                   "-Dmarrow.server=true", "-Dmarrow.headless=true", *srv_clot, *self.jvm,
+                   "-jar", str(args.server_jar), "nogui"]
+        start = monotonic()
+        with self.console.open("wb") as log:
+            self.server = subprocess.Popen(cmd, cwd=self.root, stdin=subprocess.PIPE, stdout=log,
+                                           stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        self.until(lambda: "Done (" in read_log(self.console), start + args.timeout, "server ready")
+        self.status.update(ready=True, ready_sec=round(monotonic() - start, 3))
+        for cmd in args.server_cmd:
+            self.command(cmd, args.cmd_delay)
+        if args.server_cmd:
+            self.pause(args.post_cmd_wait)
+
+    def stop_server(self):
+        if self.server is None:
+            return
+        proc = self.server
+        try:
+            if proc.poll() is None:
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+            else:
+                self.errors.append("server exited before stop")
+        except OSError as exc:
+            self.errors.append(f"server stop: {exc}")
+        finally:
+            self.status["exit_code"] = reap(proc, monotonic() + self.args.stop_timeout, self.errors)
+            proc.stdin.close()
+        if proc.returncode:
+            self.errors.append(f"server exit {proc.returncode}")
+        latest = self.root / "logs/latest.log"
+        if latest.exists():
+            shutil.copyfile(latest, self.out / "latest.log")
+        self.check_logs(read_log(self.console) + "\n" + read_log(latest),
+                        self.args.server_expect_log, self.args.server_forbid_log, self.errors)
+
+    def drive(self):
+        with ThreadPoolExecutor(max_workers=len(self.clients)) as pool:
+            pending = [pool.submit(client.run) for client in self.clients]
+            try:
+                while pending:
+                    done, pending = wait(pending, timeout=.2)
+                    for future in done:
+                        future.result()
+                    self.check()
+            except BaseException:
+                self.abort()
+                raise
+
+    def run(self):
+        args = self.args
+        owned_tmp = False
+        try:
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+            if args.tmp_dir.resolve() in (args.out_dir.resolve(), *args.out_dir.resolve().parents):
+                raise ValueError("output directory cannot be inside temporary directory")
+            # Never recursively remove a populated directory supplied by a caller.
+            args.tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if args.tmp_dir.is_symlink() or any(args.tmp_dir.iterdir()):
+                raise ValueError("tmp-dir must be new or empty")
+            owned_tmp = True
+            self.prepare()
+            self.start_server()
+            self.drive()
+        except (Exception, KeyboardInterrupt) as exc:
+            self.errors.append(str(exc) or type(exc).__name__)
+            self.abort()
+        finally:
+            try:
+                # Keep successful clients online until all workers have finished.
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    for future in [pool.submit(c.finish) for c in self.clients]:
+                        try:
+                            future.result()
+                        except Exception as exc:
+                            self.errors.append(f"client cleanup: {exc}")
+            finally:
+                try:
+                    self.stop_server()
+                except Exception as exc:
+                    self.errors.append(f"server cleanup: {exc}")
+                if owned_tmp:
+                    try:
+                        shutil.rmtree(args.tmp_dir)
+                    except OSError as exc:
+                        self.errors.append(f"temp cleanup: {exc}")
+        for c in self.clients:
+            self.errors.extend(f"{c.name}: {err}" for err in c.errors)
+        self.result.update(ok=not self.errors, elapsed_sec=round(monotonic() - self.start, 3))
+        try:
+            save(args.out_dir / "result.json", self.result)
+        except OSError as exc:
+            self.errors.append(f"writing result: {exc}")
+            self.result["ok"] = False
+        print(json.dumps(self.result, separators=(",", ":")), flush=True)
+        return 0 if self.result["ok"] else 1
+
+
+class Client:
+    def __init__(self, session, name, scenario):
+        self.session = session
+        self.args = session.args
+        self.name = name
+        self.scenario = scenario
+        self.steps = scenario["steps"]
+        if not isinstance(self.steps, list) or not all(isinstance(s, dict) for s in self.steps):
+            raise ValueError(f"{name}: steps must be an array of objects")
+        for key in ("expect_logs", "forbid_logs", "expect_shots"):
+            values = scenario.get(key, [])
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                raise ValueError(f"{name}: {key} must be an array of strings")
+        if not isinstance(scenario.get("op", False), bool):
+            raise ValueError(f"{name}: op must be boolean")
+        self.root = self.args.tmp_dir / "clients" / name
+        self.out = self.args.out_dir / "clients" / name
+        self.control = self.root / ".marrow/control.json"
+        self.uuid = offline_uuid(name).hex
+        self.proc = self.agent = None
+        self.prepared = False
+        self.errors = []
+        self.report = dict(ok=False, joins=0, disconnects=0, exit_codes=[], screenshots=[],
+                           trap_count=0, steps_passed=0, steps_total=len(self.steps), errors=self.errors)
+
+    def prepare(self):
+        self.root.mkdir(parents=True)
+        self.out.mkdir(parents=True)
+        self.prepared = True
+        (self.root / "options.txt").write_text(OPTIONS)
+        stage_configs(self.args.mod_config, self.root)
+        extract_natives(self.session.jars, self.root / "natives")
+
+    def http(self, route, body=None, timeout=10):
+        if self.agent is None:
+            raise RuntimeError("client is disconnected")
+        conn = http.client.HTTPConnection("127.0.0.1", self.agent["port"], timeout=timeout)
+        headers = {"Authorization": "Bearer " + self.agent["token"], "Content-Type": "application/json"}
+        try:
+            data = None if body is None else json.dumps(body).encode()
+            conn.request("GET" if data is None else "POST", route, data, headers)
+            response = conn.getresponse()
+            raw = response.read()
+            if response.status != 200:
+                raise RuntimeError(f"{route} HTTP {response.status}: {raw[:500]!r}")
+            if route.startswith("/screenshot"):
+                if not raw.startswith(b"\x89PNG\r\n\x1a\n") or len(raw) < 33:
+                    raise ValueError("expected PNG screenshot")
+                return raw
+            result = json.loads(raw)
+            if result.get("ok") is False:
+                raise RuntimeError(f"{route}: {result}")
+            return result
+        finally:
+            conn.close()
+
+    def state(self, timeout=5):
+        state = self.http("/state", timeout=timeout)
+        self.report["trap_count"] = max(self.report["trap_count"], state.get("trap_count", 0))
+        return state
+
+    def player_event(self, event, offset):
+        return re.search(r"(?<!\w)" + self.name + " " + event + r" the game\b",
+                         read_log(self.session.console, offset)) is not None
+
+    def connect(self, timeout):
+        if self.proc is not None:
+            raise RuntimeError("client already connected")
+        s, args, root = self.session, self.args, self.root
+        self.control.unlink(missing_ok=True)
+        natives = root / "natives"
+        client_headless = [] if args.no_headless else ["-Dmarrow.headless=true"]
+        client_clot = [f"-Dmarrow.clot={s.client_clot}"] if s.client_clot else []
+        cmd = [args.java_bin, "-Xms256M", "-Xmx" + args.client_xmx, "-Xss8m",
+               f"-Djava.io.tmpdir={root}", f"-Djava.library.path={natives}",
+               f"-Dorg.lwjgl.librarypath={natives}", f"-XX:ErrorFile={root}/hs_err_pid%p.log",
+               f"-Dmarrow.gamedir={root}", "-Dmarrow.agent=true", "-Dmarrow.agent.port=0",
+               *client_headless, *client_clot, *s.jvm,
+               "-cp", os.pathsep.join(map(str, s.jars)), s.main, "--username", self.name,
+               "--version", args.mc, "--gameDir", str(root), "--assetsDir", str(args.prism_dir / "assets"),
+               "--assetIndex", s.asset_index, "--uuid", self.uuid, "--accessToken", "0",
+               "--userType", "msa", "--versionType", "release", "--width", str(args.width),
+               "--height", str(args.height), "--quickPlayMultiplayer", f"127.0.0.1:{s.port}"]
+        env = dict(os.environ, ALSOFT_DRIVERS="null", TMPDIR=str(root))
+        if args.no_headless:
+            if env.get("SDL_VIDEO_DRIVER") == "offscreen":
+                env.pop("SDL_VIDEO_DRIVER", None)
+        else:
+            env["SDL_VIDEO_DRIVER"] = "offscreen"
+        if args.vk_icd:
+            env.update(VK_ICD_FILENAMES=args.vk_icd, VK_DRIVER_FILES=args.vk_icd)
+        self.number = len(self.report["exit_codes"]) + 1
+        self.console = self.out / f"console-session{self.number}.log"
+        self.joined = False
+        offset = s.console.stat().st_size
+        deadline = monotonic() + timeout
+        with self.console.open("wb") as log:
+            self.proc = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                         stdout=log, stderr=subprocess.STDOUT)
+
+        def ready():
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"client exited during launch ({self.proc.returncode})")
+            if self.agent is None:
+                try:
+                    control = json.loads(self.control.read_bytes())
+                except (FileNotFoundError, json.JSONDecodeError):
+                    return False
+                if control.get("pid") != self.proc.pid:
+                    return False
+                if not control.get("token") or not 0 < control["port"] < 65536:
+                    raise ValueError("invalid control.json")
+                self.agent = control
+            try:
+                state = self.state(min(3, remaining(deadline, "client ready")))
+            except (ConnectionError, TimeoutError):
+                return False
+            client = state.get("client") or {}
+            if "DisconnectedScreen" in str(client.get("screen_class") or state.get("screen")):
+                sleep(0.25)
+                reasons = []
+                for w in (client.get("screen_widgets") or []):
+                    if isinstance(w, dict):
+                        txt = str(w.get("message") or w.get("text") or "").strip()
+                        if txt and txt not in ("Back to Server List", "Back to Title Screen", "Done"):
+                            reasons.append(txt)
+                srv_tail = read_log(s.console, offset)
+                for line in srv_tail.splitlines():
+                    if any(k in line for k in ("lost connection:", "disconnect", "PACK_SYNC", "mismatch", "Incompatible", "Missing")):
+                        reasons.append(line.strip())
+                cli_tail = read_log(self.console)
+                for line in cli_tail.splitlines():
+                    if any(k in line for k in ("PACK_SYNC", "mismatch", "Incompatible", "Disconnected", "disconnect")):
+                        reasons.append(line.strip())
+                detail = " | ".join(dict.fromkeys(reasons))[:600] if reasons else "DisconnectedScreen during join"
+                self.report["disconnect_reason"] = detail
+                raise RuntimeError(f"DisconnectedScreen during join: {detail}")
+            return (state.get("in_world") is True and client.get("ready") is True
+                    and self.player_event("joined", offset))
+
+        s.until(ready, deadline, f"{self.name} ready and joined")
+        self.joined = True
+        self.report["joins"] += 1
+        if args.op_clients or self.scenario.get("op"):
+            s.command("op " + self.name, args.cmd_delay)
+
+    def disconnect(self, timeout):
+        proc = self.proc
+        if proc is None:
+            raise RuntimeError("client already disconnected")
+        deadline = monotonic() + timeout
+        offset = self.session.console.stat().st_size
+        try:
+            if proc.poll() is not None:
+                self.errors.append("client exited before quit")
+            elif self.agent:
+                try:
+                    self.state(min(3, remaining(deadline, "final state")))
+                except Exception as exc:
+                    self.errors.append(f"final state: {exc}")
+                try:
+                    self.http("/act", {"type": "quit"}, min(5, remaining(deadline, "quit")))
+                except ConnectionError:
+                    pass  # JVM can close the connection while acting on quit.
+            else:
+                proc.terminate()
+        except Exception as exc:
+            self.errors.append(f"quit: {exc}")
+        finally:
+            rc = reap(proc, deadline, self.errors)
+            self.proc = self.agent = None
+            self.report["exit_codes"].append(rc)
+            if rc != 0:
+                self.errors.append(f"client exit {rc}")
+        latest = self.root / "logs/latest.log"
+        if latest.is_file():
+            shutil.copyfile(latest, self.out / f"latest-session{self.number}.log")
+        for kind in ("console", "latest"):
+            part = self.out / f"{kind}-session{self.number}.log"
+            if part.is_file():
+                with part.open("rb") as src, (self.out / f"{kind}.log").open("ab") as dst:
+                    shutil.copyfileobj(src, dst)
+        if self.joined:
+            # Other workers may already have cancelled. Still verify this JVM left.
+            while not self.player_event("left", offset):
+                if self.session.server.poll() is not None:
+                    raise RuntimeError("server exited before leave was observed")
+                sleep(min(.1, remaining(deadline, f"{self.name} left")))
+            self.report["disconnects"] += 1
+
+    def logs(self, target):
+        if target == "server":
+            return read_log(self.session.console) + "\n" + read_log(self.session.root / "logs/latest.log")
+        if target != "client":
+            raise ValueError(f"unknown log target {target!r}")
+        logs = [self.out / "console.log", self.out / "latest.log"]
+        if self.proc:
+            logs.extend([self.console, self.root / "logs/latest.log"])
+        return "\n".join(map(read_log, logs))
+
+    def assert_state(self, path, expected, timeout):
+        deadline = monotonic() + timeout
+        while True:
+            value = self.state(min(5, remaining(deadline, path)))
+            try:
+                for key in path.split("."):
+                    value = value[int(key)] if isinstance(value, list) else value[key]
+                if value == expected and isinstance(value, bool) == isinstance(expected, bool):
+                    return
+            except (KeyError, IndexError, TypeError):
+                value = "<missing>"
+            if monotonic() + .1 >= deadline:
+                raise AssertionError(f"{path}: expected {expected!r}, got {str(value)[:300]}")
+            self.session.pause(.1)
+
+    def assert_entity(self, step, timeout):
+        target = step["entity"]
+        player = step.get("player", self.name)
+        if not isinstance(target, str) or not re.fullmatch(r"[a-z0-9_.-]+:[a-z0-9_./-]+", target):
+            raise ValueError("expected a namespaced entity ID")
+        if player is not None and (not isinstance(player, str) or not re.fullmatch("[A-Za-z0-9_]{0,16}", player)):
+            raise ValueError("expected a username, empty string or null")
+        for key in ("check_root_vehicle", "check_entities", "flush"):
+            if key in step and not isinstance(step[key], bool):
+                raise ValueError(f"{key} must be boolean")
+        root = bool(player) and step.get("check_root_vehicle", True)
+        regions = step.get("check_entities", True)
+        where = step.get("where", "any")
+        if where not in ("any", "root_vehicle", "entities"):
+            raise ValueError("where must be any, root_vehicle or entities")
+        if not (root or regions) or (where == "root_vehicle" and not root) or (where == "entities" and not regions):
+            raise ValueError("requested entity search location is disabled")
+
+        result = dict(step=self.report["steps_passed"] + 1, type=step["type"], ok=False,
+                      entity=target, player=player, where=where, playerdata_found=None,
+                      root_vehicle_present=None, root_vehicle_matches=0, mca_files_scanned=0,
+                      chunks_scanned=0, entity_region_matches=0, total_matches=0)
+        self.report.setdefault("step_results", []).append(result)
+        # Keep other clients' commands out of the interval between flush and scan.
+        with self.session.command_lock:
+            if step.get("flush", False):
+                self.session.command("save-all flush", 0, "Saved the game", timeout)
+            try:
+                scan_entities(self.session.root / "world", result, root, regions)
+            except (OSError, ValueError, struct.error, zlib.error, RecursionError) as exc:
+                # Paths include UUIDs and region coordinates. Never report raw decoder errors.
+                raise RuntimeError(f"could not read saved entity data ({type(exc).__name__})") from None
+
+        field = {"any": "total_matches", "root_vehicle": "root_vehicle_matches",
+                 "entities": "entity_region_matches"}[where]
+        count = result[field]
+        saved = step["type"] == "assert_saved_entity"
+        if bool(count) != saved:
+            expected = "at least one match" if saved else "no matches"
+            raise AssertionError(f"{target}: expected {expected}, {field}={count}")
+        result["ok"] = True
+
+    def act(self, action, timeout):
+        if action["type"] == "cmd":
+            raise ValueError("remote cmd unsupported, use server_cmd or player_cmd")
+        if action["type"] == "quit":
+            return self.disconnect(self.args.stop_timeout)
+        self.http("/act", action, timeout)
+
+    def click_slot(self, step, timeout):
+        index = step["slot"] if "slot" in step else step["index"]
+        menu = self.state()["client"].get("menu") or {}
+        for slot in menu.get("slots", []):
+            if slot.get("index", slot.get("slot")) == index:
+                self.act(dict(type="click", space="gui", x=slot["x"] + slot["w"] // 2,
+                              y=slot["y"] + slot["h"] // 2, button=step.get("button", "left")), timeout)
+                return
+        raise ValueError(f"menu slot {index} not found")
+
+    def artifact(self, name, suffix):
+        path = relative(name)
+        if path.suffix.lower() != suffix or path == Path("report.json"):
+            raise ValueError(f"invalid artifact name: {name!r}")
+        dest = self.out / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        return dest
+
+    def step(self, step):
+        s = self.session
+        kind = step["type"]
+        default = {"barrier": self.args.timeout, "reconnect": self.args.timeout, "rejoin": self.args.timeout,
+                   "disconnect": self.args.stop_timeout, "quit": self.args.stop_timeout}
+        timeout = seconds(step.get("timeout_ms", default.get(kind, 15) * 1000) / 1000)
+        if kind == "barrier":
+            s.barrier(step["name"], step.get("parties", len(s.clients)), timeout)
+        elif kind == "server_cmd":
+            s.command(step["text"], step.get("wait_ms", self.args.cmd_delay * 1000) / 1000,
+                      step.get("expect_log"), timeout)
+        elif kind == "player_cmd":
+            self.act(dict(type="key", key="t", action="tap"), timeout)
+            self.http("/wait", {"frames": 2}, timeout)
+            self.act(dict(type="type_text", text=step["text"]), timeout)
+            self.http("/wait", {"frames": 2}, timeout)
+            self.act(dict(type="key", key="enter", action="tap"), timeout)
+        elif kind == "wait":
+            if "ticks" in step:
+                raise ValueError("remote ticks unsupported, use frames, state_eq, ms, idle or barrier")
+            fields = [key for key in ("frames", "state_eq", "idle", "ms") if key in step]
+            if len(fields) != 1:
+                raise ValueError("wait requires exactly one of frames, state_eq, idle, ms")
+            field = fields[0]
+            if field == "ms":
+                s.pause(step["ms"] / 1000)
+            else:
+                self.http("/wait", {field: step[field], "timeout_ms": int(timeout * 1000)}, timeout + 1)
+        elif kind == "click_menu_slot":
+            self.click_slot(step, timeout)
+        elif kind == "assert_state":
+            self.assert_state(step["path"], step["equals"], timeout)
+        elif kind in ("assert_unsaved_entity", "assert_saved_entity"):
+            self.assert_entity(step, timeout)
+        elif kind == "state":
+            save(self.artifact(step.get("save_as", "state.json"), ".json"), self.state(timeout))
+        elif kind == "screenshot":
+            path = self.artifact(step["file"], ".png")
+            path.write_bytes(self.http("/screenshot?stage=final", timeout=timeout))
+            self.report["screenshots"].append(step["file"])
+        elif kind in ("disconnect", "quit"):
+            self.disconnect(timeout)
+        elif kind in ("reconnect", "rejoin"):
+            self.connect(timeout)
+        elif kind in ("logs_contains", "logs_absent"):
+            target = step.get("target", "client")
+            if s.matches(step["pattern"], self.logs(target)) != (kind == "logs_contains"):
+                raise AssertionError(f"{target} {kind}: {step['pattern']}")
+        elif kind == "act" and isinstance(step.get("action"), dict):
+            self.act(step["action"], timeout)
+        else:
+            action = dict(step)
+            if kind == "act":
+                if "key" not in step:
+                    raise ValueError("act requires an action object or key")
+                action["type"] = "key"
+            if action["type"] == "key":
+                action.setdefault("action", "tap")
+            self.act(action, timeout)
+
+    def run(self):
+        location = "join"
+        try:
+            self.session.check()
+            self.connect(self.args.timeout)
+            for i, step in enumerate(self.steps, 1):
+                location = f"step {i} ({step.get('type')})"
+                self.session.check()
+                self.step(step)
+                if self.errors:
+                    raise RuntimeError("client session failed")
+                self.report["steps_passed"] += 1
+        except Exception as exc:
+            self.errors.append(f"{location}: {exc}")
+            self.session.abort()
+
+    def finish(self):
+        try:
+            if self.proc is not None:
+                self.disconnect(self.args.stop_timeout)
+            self.session.check_logs(self.logs("client"),
+                                    self.args.expect_log + self.scenario.get("expect_logs", []),
+                                    self.args.forbid_log + self.scenario.get("forbid_logs", []), self.errors)
+            if self.report["trap_count"]:
+                self.errors.append(f"nonzero trap_count: {self.report['trap_count']}")
+            for shot in self.scenario.get("expect_shots", []):
+                if shot not in self.report["screenshots"] or not (self.out / shot).stat().st_size:
+                    self.errors.append(f"missing or empty screenshot: {shot}")
+        except Exception as exc:
+            self.errors.append(f"cleanup: {exc}")
+        self.report["ok"] = (not self.errors and self.report["joins"] > 0
+                             and self.report["steps_passed"] == len(self.steps))
+        if self.prepared:
+            save(self.out / "report.json", self.report)
+
+
+if __name__ == "__main__":
+    session = Session(arguments())
+    signal.signal(signal.SIGINT, session.interrupt)
+    signal.signal(signal.SIGTERM, session.interrupt)
+    sys.exit(session.run())

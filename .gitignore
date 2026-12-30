@@ -1,0 +1,24 @@
+# Local machine / fleet topology config (copy from fleet.example.json or run `marrow-fleet init`)
+fleet.json
+fleet/fleet.json
+
+# Build, test, and media capture outputs
+build/
+runs/
+tmp/
+*.clot
+*.mp4
+*.mkv
+*.wav
+*.png
+
+# Python bytecode & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp

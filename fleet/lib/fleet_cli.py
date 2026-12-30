@@ -975,6 +975,7 @@ def _parse_client_spec(spec: str | dict[str, Any], resolver: Any | None = None) 
 def _build_restart_phases(
     *,
     restart: bool = False,
+    restart_hard: bool = False,
     restart_cmds: list[str] | None = None,
     restart_expect_logs: list[str] | None = None,
     restart_forbid_logs: list[str] | None = None,
@@ -992,6 +993,16 @@ def _build_restart_phases(
             return "none"
         return resolver(s) if resolver else str(Path(os.path.expanduser(s)).resolve())
 
+    def _norm_stop_mode(val: Any, hard_flag: Any = False) -> str | None:
+        if bool(hard_flag):
+            return "kill"
+        if val is None:
+            return None
+        s = str(val).strip().lower()
+        if s not in ("clean", "kill"):
+            raise ValueError(f"Invalid restart stop_mode '{val}' (expected 'clean' or 'kill')")
+        return s
+
     phases: list[dict[str, Any]] = []
     if raw_phases:
         for ph in raw_phases:
@@ -1008,9 +1019,12 @@ def _build_restart_phases(
             pmod = _norm_mod(ph.get("mod"))
             if pmod is not None:
                 entry["mod"] = pmod
+            prev_sm = _norm_stop_mode(ph.get("prev_stop_mode") or ph.get("stop_mode"), ph.get("hard_stop"))
+            if prev_sm is not None:
+                entry["prev_stop_mode"] = prev_sm
             phases.append(entry)
     norm_rmod = _norm_mod(restart_mod)
-    if restart or restart_cmds or restart_expect_logs or restart_forbid_logs or norm_rmod is not None:
+    if restart or restart_hard or restart_cmds or restart_expect_logs or restart_forbid_logs or norm_rmod is not None:
         entry = {
             "cmds": [str(x) for x in (restart_cmds or [])],
             "expect_logs": [str(x) for x in (restart_expect_logs or [])],
@@ -1018,6 +1032,8 @@ def _build_restart_phases(
         }
         if norm_rmod is not None:
             entry["mod"] = norm_rmod
+        if restart_hard:
+            entry["prev_stop_mode"] = "kill"
         phases.append(entry)
     return phases
 
@@ -1116,6 +1132,8 @@ def run_single_job(
                         rph["clot"] = ""
                     elif pmod:
                         rph["clot"] = clot_by_host[(host.name, pmod, eff_rt)]
+                    if ph.get("prev_stop_mode"):
+                        rph["prev_stop_mode"] = ph["prev_stop_mode"]
                     resolved_phases.append(rph)
                 rp_b64 = base64.b64encode(json.dumps(resolved_phases).encode("utf-8")).decode("ascii")
                 cmd_parts += ["--restart-phases-b64", rp_b64]
@@ -1398,6 +1416,8 @@ def run_single_job(
                         rph["clot"] = ""
                     elif pmod:
                         rph["clot"] = clot_by_host[(host.name, pmod, eff_rt)]
+                    if ph.get("prev_stop_mode"):
+                        rph["prev_stop_mode"] = ph["prev_stop_mode"]
                     resolved_phases.append(rph)
                 rp_b64 = base64.b64encode(json.dumps(resolved_phases).encode("utf-8")).decode("ascii")
                 ps_args.append(f"-RestartPhasesB64 '{rp_b64}'")
@@ -2311,6 +2331,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                     _require_mojang_eula(eula_ok, "--kind server")
                     r_phases = _build_restart_phases(
                         restart=bool(args.restart),
+                        restart_hard=bool(args.restart_hard),
                         restart_cmds=args.restart_cmd,
                         restart_expect_logs=args.restart_expect_log,
                         restart_forbid_logs=args.restart_forbid_log,
@@ -2571,6 +2592,7 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         stage1_forbid_logs=list(entry.get("stage1_forbid_logs", [])),
                         restart_phases=_build_restart_phases(
                             restart=bool(entry.get("restart", False)),
+                            restart_hard=bool(entry.get("restart_hard", False)),
                             restart_cmds=list(entry.get("restart_cmds", [])),
                             restart_expect_logs=list(entry.get("restart_expect_logs", [])),
                             restart_forbid_logs=list(entry.get("restart_forbid_logs", [])),
@@ -2728,6 +2750,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--stage1-expect-log", action="append", help="Server mode: log pattern required specifically in stage 1 logs (repeatable)")
     pr.add_argument("--stage1-forbid-log", action="append", help="Server mode: log pattern forbidden specifically in stage 1 logs (repeatable)")
     pr.add_argument("--restart", action="store_true", help="Server mode: launch a second fresh JVM on the same ephemeral world after stage 1 cleanly stops")
+    pr.add_argument("--restart-hard", action="store_true", help="Server mode: abruptly kill stage 1 without 'stop' before booting stage 2 on the same ephemeral world (implies --restart)")
     pr.add_argument("--restart-mod", default=None, help="Server mode: separate mod directory or prebuilt .clot for stage 2 restarted JVM (or 'none' for vanilla stage 2; implies --restart; default inherits --mod)")
     pr.add_argument("--restart-cmd", action="append", help="Server mode: command sent to the restarted second JVM on the same ephemeral world (repeatable; implies --restart)")
     pr.add_argument("--restart-expect-log", action="append", help="Server mode: log pattern required specifically in stage 2 (restarted JVM) logs (repeatable; implies --restart)")

@@ -523,7 +523,7 @@ motd=marrow-fleet $RunId
       }
 
       $allStages = New-Object System.Collections.ArrayList
-      [void]$allStages.Add(@{ cmds = @($ServerCmds); expect_logs = @($Stage1ExpectLogs); forbid_logs = @($Stage1ForbidLogs); clot = $Clot })
+      [void]$allStages.Add(@{ cmds = @($ServerCmds); expect_logs = @($Stage1ExpectLogs); forbid_logs = @($Stage1ForbidLogs); clot = $Clot; stop_mode = "clean" })
       if ($RestartPhasesB64) {
         $rpJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($RestartPhasesB64))
         $rpArr = ConvertFrom-Json $rpJson
@@ -533,11 +533,15 @@ motd=marrow-fleet $RunId
           $pForbs = if ($ph.forbid_logs) { @($ph.forbid_logs) } else { @() }
           $hasClot = ($null -ne $ph.PSObject.Properties["clot"]) -and ($null -ne $ph.clot)
           $pClot = if ($hasClot) { [string]$ph.clot } else { $Clot }
-          [void]$allStages.Add(@{ cmds = $pCmds; expect_logs = $pExps; forbid_logs = $pForbs; clot = $pClot })
+          if (($null -ne $ph.PSObject.Properties["prev_stop_mode"]) -and ([string]$ph.prev_stop_mode -eq "kill") -and ($allStages.Count -gt 0)) {
+            $allStages[$allStages.Count - 1].stop_mode = "kill"
+          }
+          $pStop = if (($null -ne $ph.PSObject.Properties["stop_mode"]) -and ([string]$ph.stop_mode -eq "kill")) { "kill" } else { "clean" }
+          [void]$allStages.Add(@{ cmds = $pCmds; expect_logs = $pExps; forbid_logs = $pForbs; clot = $pClot; stop_mode = $pStop })
         }
       }
       if ($Restart -or ($RestartCmds.Count -gt 0) -or ($RestartExpectLogs.Count -gt 0) -or ($RestartForbidLogs.Count -gt 0)) {
-        [void]$allStages.Add(@{ cmds = @($RestartCmds); expect_logs = @($RestartExpectLogs); forbid_logs = @($RestartForbidLogs); clot = $Clot })
+        [void]$allStages.Add(@{ cmds = @($RestartCmds); expect_logs = @($RestartExpectLogs); forbid_logs = @($RestartForbidLogs); clot = $Clot; stop_mode = "clean" })
       }
 
       $numStages = $allStages.Count
@@ -648,8 +652,12 @@ motd=marrow-fleet $RunId
           if ($sentAny -and $PostCmdWaitSec -gt 0) {
             Start-Sleep -Milliseconds ([int]($PostCmdWaitSec * 1000))
           }
-          $proc.StandardInput.WriteLine("stop")
-          $proc.StandardInput.Flush()
+          if ($stageSpec.stop_mode -eq "kill") {
+            try { $proc.Kill() } catch {}
+          } else {
+            $proc.StandardInput.WriteLine("stop")
+            $proc.StandardInput.Flush()
+          }
         }
         $proc.StandardInput.Close()
 
@@ -687,7 +695,7 @@ motd=marrow-fleet $RunId
           $stageErrors += $msg
           $errors += $msg
         }
-        if ($proc.ExitCode -ne 0) {
+        if (($proc.ExitCode -ne 0) -and ($stageSpec.stop_mode -ne "kill")) {
           if ($firstNonZeroExit -eq 0) { $firstNonZeroExit = $proc.ExitCode }
           $abortRest = $true
           $msg = "${prefix}non-zero exit code: $($proc.ExitCode)"
@@ -712,6 +720,7 @@ motd=marrow-fleet $RunId
         $stagesOut += [ordered]@{
           stage       = $stageNum
           clot        = [string]$stageSpec.clot
+          stop_mode   = [string]$stageSpec.stop_mode
           ready       = $ready
           ready_sec   = $readySec
           exit_code   = $proc.ExitCode

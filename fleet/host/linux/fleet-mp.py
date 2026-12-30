@@ -17,6 +17,7 @@ a type and the following fields, with optional fields in brackets:
   state           [save_as="state.json"]
   logs_contains   pattern [target="client" or "server"]
   logs_absent     pattern [target="client" or "server"]
+  restart_server  [mode="clean"|"kill"] [flush=false] [timeout_ms]
   disconnect      [timeout_ms]                 (alias quit)
   reconnect       [timeout_ms]                 (alias rejoin)
 
@@ -417,6 +418,11 @@ class Session:
         self.out = args.out_dir / "server"
         self.console = self.out / "console.log"
         self.server = None
+        self.server_generation = 0
+        self.server_restarting = False
+        self.server_stages = []
+        self.stage_consoles = []
+        self.stage_latests = []
         self.interrupted = None
         self.clients = []
         self.cancelled = threading.Event()
@@ -454,7 +460,7 @@ class Session:
             raise RuntimeError(f"received {self.interrupted}")
         if self.cancelled.is_set():
             raise RuntimeError("session cancelled")
-        if self.server is not None and self.server.poll() is not None:
+        if not self.server_restarting and self.server is not None and self.server.poll() is not None:
             raise RuntimeError(f"server exited unexpectedly ({self.server.returncode})")
 
     def pause(self, duration):
@@ -562,13 +568,18 @@ class Session:
         for client in self.clients:
             client.prepare()
 
-    def start_server(self):
+    def start_server(self, stage=1, timeout=None):
         args = self.args
         self.check()
+        eff_timeout = args.timeout if timeout is None else timeout
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = self.result["port"] = sock.getsockname()[1]
-        (self.root / "eula.txt").write_text("eula=true\n")
+        if stage == 1:
+            (self.root / "eula.txt").write_text("eula=true\n")
+            self.console = self.out / "console.log"
+        else:
+            self.console = self.out / f"console-stage{stage}.log"
         (self.root / "server.properties").write_text(properties(args, self.port))
         if args.vanilla_server:
             cmd = [args.java_bin, "-Xms512M", "-Xmx" + args.server_xmx, "-Xss8m",
@@ -582,12 +593,93 @@ class Session:
         with self.console.open("wb") as log:
             self.server = subprocess.Popen(cmd, cwd=self.root, stdin=subprocess.PIPE, stdout=log,
                                            stderr=subprocess.STDOUT, text=True, encoding="utf-8")
-        self.until(lambda: "Done (" in read_log(self.console), start + args.timeout, "server ready")
-        self.status.update(ready=True, ready_sec=round(monotonic() - start, 3))
-        for cmd in args.server_cmd:
-            self.command(cmd, args.cmd_delay)
-        if args.server_cmd:
-            self.pause(args.post_cmd_wait)
+        self.server_generation = stage
+        self.until(lambda: "Done (" in read_log(self.console), start + eff_timeout, f"server stage {stage} ready")
+        ready_sec = round(monotonic() - start, 3)
+        if stage == 1:
+            self.status.update(ready=True, ready_sec=ready_sec)
+            for cmd_txt in args.server_cmd:
+                self.command(cmd_txt, args.cmd_delay)
+            if args.server_cmd:
+                self.pause(args.post_cmd_wait)
+        return ready_sec
+
+    def _archive_stage_logs(self, stage):
+        if stage == 1 and self.console == self.out / "console.log":
+            s1_console = self.out / "console-stage1.log"
+            shutil.copyfile(self.console, s1_console)
+            self.stage_consoles.append((1, s1_console))
+        else:
+            self.stage_consoles.append((stage, self.console))
+        latest = self.root / "logs/latest.log"
+        if latest.is_file():
+            dst = self.out / f"latest-stage{stage}.log"
+            shutil.copyfile(latest, dst)
+            self.stage_latests.append((stage, dst))
+
+    def restart_server(self, mode="clean", flush=False, timeout=None):
+        if mode not in ("clean", "kill"):
+            raise ValueError(f"restart_server mode must be 'clean' or 'kill', got {mode!r}")
+        eff_timeout = self.args.timeout if timeout is None else timeout
+        with self.command_lock:
+            self.check()
+            if self.server is None:
+                raise RuntimeError("server is not running")
+            if flush:
+                self.command("save-all flush", 0, "Saved the game", eff_timeout)
+            cur_stage = self.server_generation
+            proc = self.server
+            self.server_restarting = True
+            try:
+                if mode == "kill":
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                    if proc.poll() is None:
+                        proc.kill()
+                    exit_code = reap(proc, monotonic() + min(15.0, eff_timeout), self.errors)
+                    if IS_WINDOWS:
+                        sleep(0.3)
+                else:
+                    try:
+                        if proc.poll() is None:
+                            proc.stdin.write("stop\n")
+                            proc.stdin.flush()
+                        else:
+                            self.errors.append(f"server stage {cur_stage} exited before stop")
+                    except OSError as exc:
+                        self.errors.append(f"server stage {cur_stage} stop: {exc}")
+                    finally:
+                        exit_code = reap(proc, monotonic() + self.args.stop_timeout, self.errors)
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                    if exit_code != 0:
+                        raise RuntimeError(f"server stage {cur_stage} clean stop failed (exit {exit_code})")
+                self.server = None
+                self._archive_stage_logs(cur_stage)
+                stage_rec = dict(
+                    stage=cur_stage,
+                    stop_mode=mode,
+                    exit_code=exit_code,
+                    ready_sec=self.status.get("ready_sec") if cur_stage == 1 else self._last_ready_sec,
+                )
+                self.server_stages.append(stage_rec)
+                next_stage = cur_stage + 1
+                self._last_ready_sec = self.start_server(stage=next_stage, timeout=eff_timeout)
+                self.status["restarts"] = len(self.server_stages)
+                self.status["stages"] = list(self.server_stages)
+            finally:
+                self.server_restarting = False
+
+    def all_server_logs(self):
+        parts = [read_log(p) for _, p in self.stage_consoles]
+        parts.extend(read_log(p) for _, p in self.stage_latests)
+        parts.append(read_log(self.console))
+        parts.append(read_log(self.root / "logs/latest.log"))
+        return "\n".join(p for p in parts if p)
 
     def stop_server(self):
         if self.server is None:
@@ -603,14 +695,35 @@ class Session:
             self.errors.append(f"server stop: {exc}")
         finally:
             self.status["exit_code"] = reap(proc, monotonic() + self.args.stop_timeout, self.errors)
-            proc.stdin.close()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         if proc.returncode:
             self.errors.append(f"server exit {proc.returncode}")
         latest = self.root / "logs/latest.log"
-        if latest.exists():
-            shutil.copyfile(latest, self.out / "latest.log")
-        self.check_logs(read_log(self.console) + "\n" + read_log(latest),
-                        self.args.server_expect_log, self.args.server_forbid_log, self.errors)
+        if self.server_generation > 1:
+            self._archive_stage_logs(self.server_generation)
+            self.server_stages.append(dict(
+                stage=self.server_generation,
+                stop_mode="clean",
+                exit_code=self.status["exit_code"],
+                ready_sec=getattr(self, "_last_ready_sec", None),
+            ))
+            self.status["restarts"] = len(self.server_stages) - 1
+            self.status["stages"] = list(self.server_stages)
+            combined_c = "\n".join(f"=== STAGE {st} ===\n{read_log(p)}" for st, p in self.stage_consoles)
+            (self.out / "console.log").write_text(combined_c, encoding="utf-8")
+            if self.stage_latests:
+                combined_l = "\n".join(f"=== STAGE {st} ===\n{read_log(p)}" for st, p in self.stage_latests)
+                (self.out / "latest.log").write_text(combined_l, encoding="utf-8")
+            self.check_logs(self.all_server_logs(),
+                            self.args.server_expect_log, self.args.server_forbid_log, self.errors)
+        else:
+            if latest.exists():
+                shutil.copyfile(latest, self.out / "latest.log")
+            self.check_logs(read_log(self.console) + "\n" + read_log(latest),
+                            self.args.server_expect_log, self.args.server_forbid_log, self.errors)
 
     def drive(self):
         with ThreadPoolExecutor(max_workers=len(self.clients)) as pool:
@@ -699,6 +812,7 @@ class Client:
         self.control = self.root / ".marrow/control.json"
         self.uuid = offline_uuid(name).hex
         self.proc = self.agent = None
+        self.joined_gen = 0
         self.prepared = False
         self.errors = []
         self.report = dict(ok=False, joins=0, disconnects=0, exit_codes=[], screenshots=[],
@@ -830,6 +944,7 @@ class Client:
 
         s.until(ready, deadline, f"{self.name} ready and joined")
         self.joined = True
+        self.joined_gen = s.server_generation
         self.report["joins"] += 1
         if args.op_clients or self.scenario.get("op"):
             s.command("op " + self.name, args.cmd_delay)
@@ -839,19 +954,23 @@ class Client:
         if proc is None:
             raise RuntimeError("client already disconnected")
         deadline = monotonic() + timeout
-        offset = self.session.console.stat().st_size
+        server_restarted = self.joined_gen != self.session.server_generation
+        offset = self.session.console.stat().st_size if self.session.console.is_file() else 0
         try:
             if proc.poll() is not None:
-                self.errors.append("client exited before quit")
+                if not server_restarted:
+                    self.errors.append("client exited before quit")
             elif self.agent:
                 try:
                     self.state(min(3, remaining(deadline, "final state")))
                 except Exception as exc:
-                    self.errors.append(f"final state: {exc}")
+                    if not server_restarted:
+                        self.errors.append(f"final state: {exc}")
                 try:
                     self.http("/act", {"type": "quit"}, min(5, remaining(deadline, "quit")))
-                except ConnectionError:
-                    pass  # JVM can close the connection while acting on quit.
+                except (ConnectionError, TimeoutError, RuntimeError):
+                    if server_restarted and proc.poll() is None:
+                        proc.terminate()
             else:
                 proc.terminate()
         except Exception as exc:
@@ -860,7 +979,7 @@ class Client:
             rc = reap(proc, deadline, self.errors)
             self.proc = self.agent = None
             self.report["exit_codes"].append(rc)
-            if rc != 0:
+            if rc != 0 and not server_restarted:
                 self.errors.append(f"client exit {rc}")
         latest = self.root / "logs/latest.log"
         if latest.is_file():
@@ -871,16 +990,19 @@ class Client:
                 with part.open("rb") as src, (self.out / f"{kind}.log").open("ab") as dst:
                     shutil.copyfileobj(src, dst)
         if self.joined:
-            # Other workers may already have cancelled. Still verify this JVM left.
-            while not self.player_event("left", offset):
-                if self.session.server.poll() is not None:
-                    raise RuntimeError("server exited before leave was observed")
-                sleep(min(.1, remaining(deadline, f"{self.name} left")))
-            self.report["disconnects"] += 1
+            if server_restarted:
+                self.report["disconnects"] += 1
+            else:
+                # Other workers may already have cancelled. Still verify this JVM left.
+                while not self.player_event("left", offset):
+                    if self.session.server is None or self.session.server.poll() is not None:
+                        raise RuntimeError("server exited before leave was observed")
+                    sleep(min(.1, remaining(deadline, f"{self.name} left")))
+                self.report["disconnects"] += 1
 
     def logs(self, target):
         if target == "server":
-            return read_log(self.session.console) + "\n" + read_log(self.session.root / "logs/latest.log")
+            return self.session.all_server_logs()
         if target != "client":
             raise ValueError(f"unknown log target {target!r}")
         logs = [self.out / "console.log", self.out / "latest.log"]
@@ -974,6 +1096,7 @@ class Client:
         s = self.session
         kind = step["type"]
         default = {"barrier": self.args.timeout, "reconnect": self.args.timeout, "rejoin": self.args.timeout,
+                   "restart_server": self.args.timeout,
                    "disconnect": self.args.stop_timeout, "quit": self.args.stop_timeout}
         timeout = seconds(step.get("timeout_ms", default.get(kind, 15) * 1000) / 1000)
         if kind == "barrier":
@@ -1010,9 +1133,17 @@ class Client:
             path = self.artifact(step["file"], ".png")
             path.write_bytes(self.http("/screenshot?stage=final", timeout=timeout))
             self.report["screenshots"].append(step["file"])
+        elif kind == "restart_server":
+            mode = step.get("mode", "clean")
+            flush = step.get("flush", False)
+            if not isinstance(flush, bool):
+                raise ValueError("restart_server flush must be boolean")
+            s.restart_server(mode=mode, flush=flush, timeout=timeout)
         elif kind in ("disconnect", "quit"):
             self.disconnect(timeout)
         elif kind in ("reconnect", "rejoin"):
+            if self.proc is not None and self.joined_gen != s.server_generation:
+                self.disconnect(self.args.stop_timeout)
             self.connect(timeout)
         elif kind in ("logs_contains", "logs_absent"):
             target = step.get("target", "client")

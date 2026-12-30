@@ -71,6 +71,7 @@ Each `--client NAME=PATH` file is a JSON object:
 | `screenshot` | `file` (relative `.png`) | Captures a live PNG from the client's framebuffer via `/screenshot` and verifies PNG signature. |
 | `state` | `[save_as="state.json"]` | Dumps the full `/state` JSON into `clients/<Name>/<save_as>`. |
 | `logs_contains` / `logs_absent` | `pattern`, `[target="client"\|"server"]` | Asserts a literal substring (or `re:<regex>` / `--regex`) in client or server logs. |
+| `restart_server` | `[mode="clean"\|"kill"]`, `[flush=false]`, `[timeout_ms]` | Stops (`clean`) or abruptly kills (`kill`, no `stop`) ONLY this job's dedicated server JVM (optionally running `save-all flush` first) and restarts it on the exact same ephemeral world. Sync clients with `barrier` before/after, then run `reconnect` to rejoin the same players. |
 | `disconnect` (alias `quit`) | `[timeout_ms]` | Cleanly quits the client JVM and waits for `<Name> left the game` on the server. |
 | `reconnect` (alias `rejoin`) | `[timeout_ms]` | Relaunches the client JVM with the **same username, UUID, and `gameDir`** and waits for rejoin. |
 | `assert_unsaved_entity` / `assert_saved_entity` | `entity`, `[player]`, `[check_root_vehicle=true]`, `[check_entities=true]`, `[where="any"\|"root_vehicle"\|"entities"]`, `[flush=false]` | Scans on-disk MC `26.4.1` `world/players/data/<uuid>.dat` (`RootVehicle`) and `world/dimensions/*/*/entities/*.mca` (including recursive `Passengers`), recording privacy-safe counts only. Set `"flush": true` to run `save-all flush` and wait for `Saved the game` first. |

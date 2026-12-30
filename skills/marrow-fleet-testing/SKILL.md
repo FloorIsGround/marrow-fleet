@@ -27,7 +27,7 @@ marrow-fleet status
 | Goal | Command pattern |
 |---|---|
 | Dedicated server smoke + command checks | `marrow-fleet run --kind server --mod <dir-or-clot> --server-cmd '...' --expect-log '...' --forbid-log '/ERROR]'` |
-| Save/load persistence across JVM restart | Add `--restart-cmd '...' --restart-expect-log '...'` (and optionally `--restart-mod <dir-or-clot\|none>`, `--stage1-expect-log`, `--stage1-forbid-log`) |
+| Save/load persistence across JVM restart (clean or crash) | Add `--restart-cmd '...' --restart-expect-log '...'` (add `--restart-hard` or matrix `stop_mode: "kill"` for an abrupt crash kill without `stop`; optionally `--restart-mod <dir-or-clot\|none>`, `--stage1-expect-log`, `--stage1-forbid-log`) |
 | Isolated `.bcfg` / mod config matrix | Add repeatable `--mod-config /path/variant.bcfg=my-mod.bcfg` (regular non-symlink copy into disposable `<gameDir>/config/`) |
 | Single-client rendering & screenshot proof | `marrow-fleet run --kind client --mod <dir-or-clot> --scenario <scenario.json.txt> --expect-shot shot.png` |
 | Multi-player interaction / GUI races / reconnect / asymmetric packs | `marrow-fleet run --kind multiplayer --mod <srv_mod> [--client-mod <cli_mod\|none>] [--vanilla-server] --client A=a.json --client B=b.json` |

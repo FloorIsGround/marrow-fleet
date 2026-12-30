@@ -184,18 +184,26 @@ def pgid_alive(pgid):
         return True
 
 stop_sig = 0
+hard_kill = False
 proc = None
 
 def on_sig(signum, _frame):
-    global stop_sig
+    global stop_sig, hard_kill
     stop_sig = signum
-    if proc is not None:
+    if signum == signal.SIGUSR1:
+        hard_kill = True
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    elif proc is not None:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
 
-for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+for _s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
     signal.signal(_s, on_sig)
 
 proc = subprocess.Popen(args, cwd=cwd, start_new_session=True, close_fds=True)
@@ -229,13 +237,17 @@ finally:
                 pass
     reap_nonblocking()
     if pgid_alive(pgid) or list_descendants(my_pid):
-        send_all(signal.SIGTERM)
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline:
-            reap_nonblocking()
-            if not pgid_alive(pgid) and not list_descendants(my_pid):
-                break
-            time.sleep(0.05)
+        if hard_kill:
+            send_all(signal.SIGKILL)
+            rc = 137
+        else:
+            send_all(signal.SIGTERM)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                reap_nonblocking()
+                if not pgid_alive(pgid) and not list_descendants(my_pid):
+                    break
+                time.sleep(0.05)
         if pgid_alive(pgid) or list_descendants(my_pid):
             send_all(signal.SIGKILL)
             kill_deadline = time.monotonic() + 1.0
@@ -759,19 +771,26 @@ s3 = rem.index("--")
 r_exps = [x for x in rem[:s3] if x]
 r_forbs = [x for x in rem[s3 + 1:] if x]
 
-stages = [{"cmds": stage1_cmds, "expect_logs": stage1_exps, "forbid_logs": stage1_forbs, "clot": default_clot}]
+stages = [{"cmds": stage1_cmds, "expect_logs": stage1_exps, "forbid_logs": stage1_forbs, "clot": default_clot, "stop_mode": "clean"}]
 if b64:
     decoded = json.loads(base64.b64decode(b64).decode("utf-8"))
     for ph in decoded:
         st_clot = str(ph["clot"]) if "clot" in ph and ph["clot"] is not None else default_clot
+        prev_sm = str(ph.get("prev_stop_mode") or "").strip().lower()
+        if prev_sm == "kill" and stages:
+            stages[-1]["stop_mode"] = "kill"
+        st_sm = str(ph.get("stop_mode") or "clean").strip().lower()
+        if st_sm not in ("clean", "kill"):
+            st_sm = "clean"
         stages.append({
             "cmds": [str(x) for x in (ph.get("cmds") or ph.get("server_cmds") or [])],
             "expect_logs": [str(x) for x in (ph.get("expect_logs") or [])],
             "forbid_logs": [str(x) for x in (ph.get("forbid_logs") or [])],
             "clot": st_clot,
+            "stop_mode": st_sm,
         })
 if restart_enabled or r_cmds or r_exps or r_forbs:
-    stages.append({"cmds": r_cmds, "expect_logs": r_exps, "forbid_logs": r_forbs, "clot": default_clot})
+    stages.append({"cmds": r_cmds, "expect_logs": r_exps, "forbid_logs": r_forbs, "clot": default_clot, "stop_mode": "clean"})
 
 phases_file.write_text(json.dumps(stages), encoding="utf-8")
 PY
@@ -817,6 +836,7 @@ PY
             fi
 
             STAGE_CLOT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[int(sys.argv[2])].get("clot",""))' "$PHASES_FILE" "$STAGE_IDX")"
+            STAGE_STOP_MODE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[int(sys.argv[2])].get("stop_mode","clean"))' "$PHASES_FILE" "$STAGE_IDX")"
             STAGE_JVM_ARGS=("${JVM_BASE_ARGS[@]}")
             if [[ -n "$STAGE_CLOT" ]]; then
                 STAGE_JVM_ARGS+=("-Dmarrow.clot=${STAGE_CLOT}")
@@ -874,7 +894,11 @@ PY
                 if [[ "$CMD_COUNT" -gt 0 && "$POST_CMD_WAIT_SEC" != "0" ]]; then
                     sleep "$POST_CMD_WAIT_SEC"
                 fi
-                printf 'stop\n' >&3
+                if [[ "$STAGE_STOP_MODE" == "kill" ]]; then
+                    kill -USR1 "$SRV_PID" 2>/dev/null || true
+                else
+                    printf 'stop\n' >&3
+                fi
             else
                 kill -TERM "$SRV_PID" 2>/dev/null || true
             fi
@@ -899,7 +923,7 @@ PY
                 OVERALL_READY=0
                 ABORT_REST=1
             fi
-            if [[ $SRV_EXIT -ne 0 ]]; then
+            if [[ $SRV_EXIT -ne 0 && "$STAGE_STOP_MODE" != "kill" ]]; then
                 [[ $FIRST_NONZERO_EXIT -eq 0 ]] && FIRST_NONZERO_EXIT=$SRV_EXIT
                 ABORT_REST=1
             fi
@@ -907,7 +931,7 @@ PY
                 FIRST_FAIL_REASON="$FAIL_REASON"
             fi
 
-            python3 - "$STAGES_META" "$STAGE_NUM" "$READY" "$READY_SEC" "$SRV_EXIT" "$FAIL_REASON" "$STAGE_CONSOLE_NAME" "$STAGE_LATEST_NAME" <<'PY'
+            python3 - "$STAGES_META" "$STAGE_NUM" "$READY" "$READY_SEC" "$SRV_EXIT" "$FAIL_REASON" "$STAGE_CONSOLE_NAME" "$STAGE_LATEST_NAME" "$STAGE_STOP_MODE" <<'PY'
 import json, sys
 with open(sys.argv[1], "a", encoding="utf-8") as f:
     f.write(json.dumps({
@@ -916,6 +940,7 @@ with open(sys.argv[1], "a", encoding="utf-8") as f:
         "ready": bool(int(sys.argv[3])),
         "ready_sec": int(sys.argv[4]),
         "exit_code": int(sys.argv[5]),
+        "stop_mode": sys.argv[9],
         "fail_reason": sys.argv[6],
         "console_log": sys.argv[7],
         "latest_log": sys.argv[8],
@@ -991,7 +1016,7 @@ for idx, st in enumerate(stages_meta):
             msg = f"{prefix}server never reached ready state"
             st_errors.append(msg)
             errors.append(msg)
-        if st.get("exit_code", 0) != 0:
+        if st.get("exit_code", 0) != 0 and st.get("stop_mode", "clean") != "kill":
             msg = f"{prefix}non-zero exit code: {st['exit_code']}"
             st_errors.append(msg)
             errors.append(msg)
@@ -1020,6 +1045,7 @@ for idx, st in enumerate(stages_meta):
     stages_out.append({
         "stage": sn,
         "clot": spec.get("clot", ""),
+        "stop_mode": st.get("stop_mode", "clean"),
         "ready": st["ready"],
         "ready_sec": st["ready_sec"],
         "exit_code": st["exit_code"],

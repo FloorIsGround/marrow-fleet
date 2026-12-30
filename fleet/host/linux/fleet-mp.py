@@ -37,6 +37,8 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
+import select
 import shutil
 import signal
 import socket
@@ -105,6 +107,7 @@ save-all flush and wait for "Saved the game" before reading (default false).
     parser.add_argument("--vanilla-server", action="store_true")
     parser.add_argument("--accept-eula", action="store_true")
     parser.add_argument("--no-headless", action="store_true")
+    parser.add_argument("--per-client-xvfb", action="store_true")
     parser.add_argument("--regex", action="store_true")
     parser.add_argument("--client", action="append", required=True, metavar="NAME=SCENARIO")
     for flag in ("server-cmd", "probe-jar", "jvm-arg", "mod-config", "expect-log", "forbid-log",
@@ -812,6 +815,9 @@ class Client:
         self.control = self.root / ".marrow/control.json"
         self.uuid = offline_uuid(name).hex
         self.proc = self.agent = None
+        self.xvfb_proc = None
+        self.xvfb_display = None
+        self.xvfb_xauth = None
         self.joined_gen = 0
         self.prepared = False
         self.errors = []
@@ -858,6 +864,80 @@ class Client:
         return re.search(r"(?<!\w)" + self.name + " " + event + r" the game\b",
                          read_log(self.session.console, offset)) is not None
 
+    def _start_xvfb(self, timeout=15):
+        if IS_WINDOWS or not self.args.per_client_xvfb:
+            return
+        self._stop_xvfb()
+        xauth = self.root / f"Xauthority-session{self.number}"
+        cookie = secrets.token_bytes(16)
+        # FamilyWild (0xFFFF) MIT-MAGIC-COOKIE-1 allows private auth for the display chosen by -displayfd.
+        blob = struct.pack(">HHHH", 0xFFFF, 0, 0, 18) + b"MIT-MAGIC-COOKIE-1" + struct.pack(">H", len(cookie)) + cookie
+        xauth.write_bytes(blob)
+        xauth.chmod(0o600)
+        xvfb_log = self.root / f"xvfb-session{self.number}.log"
+        xvfb_w = max(self.args.width, 1280)
+        xvfb_h = max(self.args.height, 720)
+        rfd, wfd = os.pipe()
+        os.set_inheritable(wfd, True)
+        proc = None
+        try:
+            with xvfb_log.open("wb") as log:
+                proc = subprocess.Popen(
+                    ["Xvfb", "-displayfd", str(wfd), "-auth", str(xauth),
+                     "-nolisten", "tcp", "-screen", "0", f"{xvfb_w}x{xvfb_h}x24"],
+                    pass_fds=(wfd,), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                )
+            os.close(wfd)
+            wfd = -1
+            buf = b""
+            deadline = monotonic() + timeout
+            while b"\n" not in buf:
+                rem = deadline - monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"Xvfb displayfd timed out after {timeout}s")
+                ready, _, _ = select.select([rfd], [], [], min(0.25, rem))
+                if ready:
+                    chunk = os.read(rfd, 64)
+                    if not chunk:
+                        break
+                    buf += chunk
+                elif proc.poll() is not None:
+                    break
+            disp_str = buf.decode("ascii", errors="replace").strip()
+            if not disp_str.isdigit() or proc.poll() is not None:
+                detail = read_log(xvfb_log)[-400:].strip()
+                raise RuntimeError(f"Xvfb failed to start (rc={proc.poll()}, disp={disp_str!r}): {detail}")
+            self.xvfb_proc = proc
+            self.xvfb_display = f":{disp_str}"
+            self.xvfb_xauth = xauth
+            self.report.setdefault("displays", []).append(self.xvfb_display)
+        except BaseException:
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                reap(proc, monotonic() + 3, self.errors)
+            raise
+        finally:
+            if wfd >= 0:
+                os.close(wfd)
+            os.close(rfd)
+
+    def _stop_xvfb(self):
+        proc = self.xvfb_proc
+        self.xvfb_proc = None
+        self.xvfb_display = None
+        self.xvfb_xauth = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            reap(proc, monotonic() + 5, self.errors)
+
     def connect(self, timeout):
         if self.proc is not None:
             raise RuntimeError("client already connected")
@@ -884,16 +964,21 @@ class Client:
                "--assetIndex", s.asset_index, "--uuid", self.uuid, "--accessToken", "0",
                "--userType", "msa", "--versionType", "release", "--width", str(args.width),
                "--height", str(args.height), "--quickPlayMultiplayer", f"127.0.0.1:{s.port}"]
+        self.number = len(self.report["exit_codes"]) + 1
+        self._start_xvfb(min(15, timeout))
         env = dict(os.environ, ALSOFT_DRIVERS="null", TMPDIR=str(root), TMP=str(root), TEMP=str(root))
         if not IS_WINDOWS:
             if args.no_headless:
                 if env.get("SDL_VIDEO_DRIVER") == "offscreen":
                     env.pop("SDL_VIDEO_DRIVER", None)
+                if self.xvfb_display:
+                    env["DISPLAY"] = self.xvfb_display
+                    if self.xvfb_xauth:
+                        env["XAUTHORITY"] = str(self.xvfb_xauth)
             else:
                 env["SDL_VIDEO_DRIVER"] = "offscreen"
             if args.vk_icd:
                 env.update(VK_ICD_FILENAMES=args.vk_icd, VK_DRIVER_FILES=args.vk_icd)
-        self.number = len(self.report["exit_codes"]) + 1
         self.console = self.out / f"console-session{self.number}.log"
         self.joined = False
         offset = s.console.stat().st_size
@@ -978,6 +1063,7 @@ class Client:
         finally:
             rc = reap(proc, deadline, self.errors)
             self.proc = self.agent = None
+            self._stop_xvfb()
             self.report["exit_codes"].append(rc)
             if rc != 0 and not server_restarted:
                 self.errors.append(f"client exit {rc}")
@@ -1181,6 +1267,7 @@ class Client:
         try:
             if self.proc is not None:
                 self.disconnect(self.args.stop_timeout)
+            self._stop_xvfb()
             self.session.check_logs(self.logs("client"),
                                     self.args.expect_log + self.scenario.get("expect_logs", []),
                                     self.args.forbid_log + self.scenario.get("forbid_logs", []), self.errors)

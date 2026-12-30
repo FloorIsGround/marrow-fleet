@@ -2103,7 +2103,9 @@ PY
         if [[ "$RENDER_MODE" == "gpu" ]]; then
             MP_CMD+=(--no-headless)
             if [[ -z "$GPU_DISPLAY" ]]; then
-                if command -v xvfb-run >/dev/null 2>&1; then
+                if command -v Xvfb >/dev/null 2>&1; then
+                    MP_CMD+=(--per-client-xvfb)
+                elif command -v xvfb-run >/dev/null 2>&1; then
                     USE_XVFB=1
                 elif DETECTED_DISP="$(resolve_x11_display)"; then
                     GPU_DISPLAY="$DETECTED_DISP"

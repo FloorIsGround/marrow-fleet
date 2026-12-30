@@ -1239,6 +1239,8 @@ def run_single_job(
                 cmd_parts.append("--sound-test")
             if job.max_fps is not None:
                 cmd_parts += ["--max-fps", str(job.max_fps)]
+            if job.kind == "client" and job.pool == "gpu" and job.gpu_exclusive:
+                cmd_parts.append("--gpu-exclusive")
             if job.accept_eula:
                 cmd_parts.append("--accept-eula")
             for pat in job.expect_logs:
@@ -1325,6 +1327,8 @@ def run_single_job(
                 cmd_parts.append("--sound-test")
             if job.max_fps is not None:
                 cmd_parts += ["--max-fps", str(job.max_fps)]
+            if job.kind == "client" and job.pool == "gpu" and job.gpu_exclusive:
+                cmd_parts.append("--gpu-exclusive")
             if not job.use_agent:
                 cmd_parts.append("--vanilla-server")
             if job.accept_eula:
@@ -1390,6 +1394,8 @@ def run_single_job(
                 ps_args.append("-SoundTest")
             if job.max_fps is not None:
                 ps_args.append(f"-MaxFps {job.max_fps}")
+            if job.kind == "client" and job.pool == "gpu" and job.gpu_exclusive:
+                ps_args.append("-GpuExclusive")
             if not job.use_agent:
                 ps_args.append("-VanillaServer")
             if job.regex_logs:
@@ -1532,6 +1538,8 @@ def run_single_job(
                 ps_args.append("-SoundTest")
             if job.max_fps is not None:
                 ps_args.append(f"-MaxFps {job.max_fps}")
+            if job.kind == "client" and job.pool == "gpu" and job.gpu_exclusive:
+                ps_args.append("-GpuExclusive")
             if job.expect_logs:
                 arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.expect_logs)
                 ps_args.append(f"-ExpectLogs @({arr})")
@@ -1624,6 +1632,8 @@ def run_single_job(
                 ps_args.append("-SoundTest")
             if job.max_fps is not None:
                 ps_args.append(f"-MaxFps {job.max_fps}")
+            if job.kind == "client" and job.pool == "gpu" and job.gpu_exclusive:
+                ps_args.append("-GpuExclusive")
             if not job.use_agent:
                 ps_args.append("-VanillaServer")
             if job.regex_logs:
@@ -2398,6 +2408,46 @@ def _parse_max_fps(raw: Any, context: str = "--max-fps") -> int | None:
     return val
 
 
+def _scenario_max_fps(scenario_path: str | None) -> int | None:
+    if not scenario_path:
+        return None
+    try:
+        obj = json.loads(Path(scenario_path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    opts = obj.get("options") if isinstance(obj, dict) else None
+    if not isinstance(opts, dict):
+        return None
+    val = opts.get("maxFps")
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return None
+
+
+def _compute_gpu_exclusive(
+    *,
+    kind: str,
+    render: str,
+    max_fps: int | None,
+    scenario: str | None,
+    probe_jars: list[str],
+    rounds: int,
+    force_exclusive: bool,
+) -> bool:
+    if force_exclusive:
+        return True
+    if kind != "client":
+        return True
+    if render != "headless":
+        return True
+    if probe_jars or rounds > 1:
+        return True
+    eff_fps = max_fps if max_fps is not None else _scenario_max_fps(scenario)
+    if eff_fps is None or eff_fps > 120:
+        return True
+    return False
+
+
 def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
     hosts = cfg.select_hosts(args.hosts)
     eula_ok = bool(cfg.accept_mojang_eula or getattr(args, "accept_mojang_eula", False))
@@ -2464,6 +2514,15 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                     allow_input_write=bool(args.allow_input_write),
                                     sound_test=bool(args.sound_test),
                                     max_fps=parsed_max_fps,
+                                    gpu_exclusive=_compute_gpu_exclusive(
+                                        kind="client",
+                                        render=eff_render,
+                                        max_fps=parsed_max_fps,
+                                        scenario=sc,
+                                        probe_jars=args.probe_jar or [],
+                                        rounds=args.rounds,
+                                        force_exclusive=bool(args.gpu_exclusive),
+                                    ),
                                     scenario=sc,
                                     render=eff_render,
                                     timeout_sec=args.timeout,
@@ -2587,6 +2646,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 client_allow_input_write=bool(args.client_allow_input_write),
                                 sound_test=bool(args.sound_test),
                                 max_fps=parsed_max_fps,
+                                gpu_exclusive=True,
                                 render=eff_render,
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
@@ -2734,6 +2794,7 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
         entry_allow_input_write = bool(entry.get("allow_input_write", data.get("allow_input_write", False)))
         entry_client_allow_input_write = bool(entry.get("client_allow_input_write", data.get("client_allow_input_write", False)))
         entry_sound_test = bool(entry.get("sound_test", data.get("sound_test", False)))
+        entry_force_gpu_exclusive = bool(entry.get("gpu_exclusive", data.get("gpu_exclusive", False)))
         raw_max_fps = entry.get("max_fps") if "max_fps" in entry else data.get("max_fps")
         entry_max_fps = _parse_max_fps(raw_max_fps, f"matrix job '{entry.get('name') or i}' max_fps")
         if entry_sound_test and kind not in {"client", "multiplayer"}:
@@ -2768,6 +2829,15 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         client_allow_input_write=entry_client_allow_input_write,
                         sound_test=entry_sound_test,
                         max_fps=entry_max_fps,
+                        gpu_exclusive=_compute_gpu_exclusive(
+                            kind=kind,
+                            render=eff_render,
+                            max_fps=entry_max_fps,
+                            scenario=scenario,
+                            probe_jars=probe_jars,
+                            rounds=rounds,
+                            force_exclusive=entry_force_gpu_exclusive,
+                        ),
                         scenario=scenario,
                         render=eff_render,
                         timeout_sec=int(entry.get("timeout_sec", cfg.defaults.get("timeout_sec", 180))),
@@ -2909,6 +2979,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--render", choices=["auto", "headless", "gpu", "software"], default="auto")
     pr.add_argument("--sound-test", action="store_true", help="Client/multiplayer mode: opt-in disposable sound test options (soundCategory_master=1.0, music/record=0.0, showSubtitles=true) using null audio (multiplayer) or ephemeral wave capture discarded on exit (client); default silent options unchanged")
     pr.add_argument("--max-fps", default=None, help="Client/multiplayer mode: override Minecraft maxFps (integer 10..=260, or 'unlimited' for 260); overrides scenario options.maxFps when specified, otherwise inherits scenario/runtime default (multiplayer defaults to 45)")
+    pr.add_argument("--gpu-exclusive", action="store_true", help="GPU client mode: force exclusive GPU slot acquisition (locks all GPU slots on host even when --render headless and --max-fps <= 120)")
     pr.add_argument("--instances", type=int, default=1, help="Instances per host/job (runs parallel or queued)")
     pr.add_argument("--rounds", type=int, default=1, help="Repeat job sequence N rounds per host (default: 1)")
     pr.add_argument("--interleave", choices=["abba", "abc"], default="abba", help="Multi-round ordering per host (default: abba)")

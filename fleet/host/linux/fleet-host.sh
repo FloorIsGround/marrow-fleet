@@ -15,6 +15,7 @@ JAVA_BIN="${JAVA_BIN:-$(command -v java || true)}"
 BLOOD_BIN="${BLOOD_BIN:-$HOME/.blood/bin/blood}"
 MAX_CPU_SLOTS="${MAX_CPU_SLOTS:-3}"
 MAX_GPU_SLOTS="${MAX_GPU_SLOTS:-1}"
+HOST_MAX_GPU_SLOTS="$MAX_GPU_SLOTS"
 QUEUE_TIMEOUT_SEC="${QUEUE_TIMEOUT_SEC:-900}"
 
 MARROW_BIN="${MARROW_BIN:-$MARROW_RUNTIME_DIR/bin/marrow}"
@@ -46,9 +47,8 @@ fi
 CMD="${1:-}"
 shift || true
 
-SLOT_FD=""
-SLOT_LOCK_FILE=""
-SLOT_OWNER_FILE=""
+SLOT_FDS=()
+SLOT_OWNER_FILES=()
 QUEUE_TICKET_FD=""
 QUEUE_TICKET_FILE=""
 QUEUE_WAIT_OUT=""
@@ -115,15 +115,17 @@ release_locks() {
         eval "exec ${ACTIVE_LOCK_FD}>&-" 2>/dev/null || true
         ACTIVE_LOCK_FD=""
     fi
-    if [[ -n "$SLOT_FD" ]]; then
-        # Remove sidecar owner metadata while we still hold the exclusive slot flock.
-        if [[ -n "$SLOT_OWNER_FILE" ]]; then
-            rm -f "$SLOT_OWNER_FILE" 2>/dev/null || true
-            SLOT_OWNER_FILE=""
-        fi
-        SLOT_LOCK_FILE=""
-        eval "exec ${SLOT_FD}>&-" 2>/dev/null || true
-        SLOT_FD=""
+    if [[ ${#SLOT_FDS[@]} -gt 0 ]]; then
+        # Remove sidecar owner metadata while we still hold the exclusive slot flocks.
+        local of fd
+        for of in "${SLOT_OWNER_FILES[@]+"${SLOT_OWNER_FILES[@]}"}"; do
+            [[ -n "$of" ]] && rm -f "$of" 2>/dev/null || true
+        done
+        SLOT_OWNER_FILES=()
+        for fd in "${SLOT_FDS[@]}"; do
+            [[ -n "$fd" ]] && eval "exec ${fd}>&-" 2>/dev/null || true
+        done
+        SLOT_FDS=()
     fi
 }
 
@@ -148,6 +150,9 @@ trap release_locks EXIT
 _ISOLATED_SUPERVISOR_PY='
 import ctypes, os, signal, subprocess, sys, time
 from pathlib import Path
+
+# Close any inherited host slot/ticket/active lock FDs (7, 8, 9, 10, ...) before spawning children.
+os.closerange(3, 64)
 
 args = sys.argv[1:]
 cwd = None
@@ -355,6 +360,7 @@ if mode == "mint":
     pid = int(sys.argv[5])
     run_id = sys.argv[6]
     staging_file = Path(sys.argv[7])
+    exclusive = bool(int(sys.argv[8])) if len(sys.argv) > 8 else False
     queue_dir = locks_dir / "queue" / pool
     staging_dir = locks_dir / "queue" / ".staging"
     queue_dir.mkdir(parents=True, exist_ok=True)
@@ -382,6 +388,7 @@ if mode == "mint":
             "run_id": run_id,
             "pool": pool,
             "max_slots": max_slots,
+            "exclusive": exclusive,
             "enqueued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }).encode("utf-8") + b"\n"
 
@@ -411,6 +418,7 @@ elif mode == "wait":
     start_ts = float(sys.argv[6])
     my_seq = int(sys.argv[7])
     my_ticket = Path(sys.argv[8])
+    exclusive = bool(int(sys.argv[9])) if len(sys.argv) > 9 else False
     queue_dir = locks_dir / "queue" / pool
 
     initial_ppid = os.getppid()
@@ -487,14 +495,22 @@ elif mode == "wait":
             if alive:
                 older_live.append(omax)
 
-        for slot_idx in range(max_slots):
-            # Reserve slot_idx for any older live waiter that can also use slot_idx.
-            if any(omax > slot_idx for omax in older_live):
-                continue
-            if is_slot_free(locks_dir / f"{pool}-slot-{slot_idx}.lock"):
+        if exclusive:
+            # Exclusive jobs wait until no older live waiter exists in this pool
+            # and every slot 0..max_slots-1 is simultaneously free.
+            if not older_live and all(is_slot_free(locks_dir / f"{pool}-slot-{s}.lock") for s in range(max_slots)):
                 waited = int(max(0.0, time.time() - start_ts))
-                print(f"{slot_idx}\t{waited}")
+                print(f"all\t{waited}")
                 sys.exit(0)
+        else:
+            for slot_idx in range(max_slots):
+                # Reserve slot_idx for any older live waiter that can also use slot_idx.
+                if any(omax > slot_idx for omax in older_live):
+                    continue
+                if is_slot_free(locks_dir / f"{pool}-slot-{slot_idx}.lock"):
+                    waited = int(max(0.0, time.time() - start_ts))
+                    print(f"{slot_idx}\t{waited}")
+                    sys.exit(0)
 
         waited = int(max(0.0, time.time() - start_ts))
         if time.monotonic() >= deadline:
@@ -513,6 +529,7 @@ elif mode == "write-owner":
     owner_file = Path(sys.argv[3])
     pid = sys.argv[4]
     run_id = sys.argv[5]
+    fd_num = int(sys.argv[6]) if len(sys.argv) > 6 else 9
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     payload = f"{pid} {ts} {run_id}\n".encode("utf-8")
 
@@ -521,10 +538,10 @@ elif mode == "write-owner":
     tmp.write_bytes(payload)
     os.replace(tmp, owner_file)
 
-    # 2. Update the already-locked .lock file via inherited FD 9 (write before ftruncate so never 0-byte).
-    os.lseek(9, 0, os.SEEK_SET)
-    os.write(9, payload)
-    os.ftruncate(9, len(payload))
+    # 2. Update the already-locked .lock file via inherited lock FD (write before ftruncate so never 0-byte).
+    os.lseek(fd_num, 0, os.SEEK_SET)
+    os.write(fd_num, payload)
+    os.ftruncate(fd_num, len(payload))
     sys.exit(0)
 else:
     sys.exit(2)
@@ -534,6 +551,7 @@ acquire_slot() {
     local pool="$1"
     local max_slots="$2"
     local timeout_sec="$3"
+    local exclusive="${4:-0}"
     local start_ts
     start_ts="$(date +%s)"
 
@@ -549,7 +567,7 @@ acquire_slot() {
     QUEUE_TICKET_FILE="$staging_file"
 
     local minted=""
-    minted="$(python3 -c "$_SLOT_QUEUE_PY" mint "$FLEET_ROOT/locks" "$pool" "$max_slots" "$$" "${RUN_ID:-unknown}" "$staging_file" 7>&- 8>&- 9>&-)"
+    minted="$(python3 -c "$_SLOT_QUEUE_PY" mint "$FLEET_ROOT/locks" "$pool" "$max_slots" "$$" "${RUN_ID:-unknown}" "$staging_file" "$exclusive" 7>&- 8>&- 9>&-)"
     local my_seq="${minted%%$'\t'*}"
     local ticket_path="${minted#*$'\t'}"
     if [[ -z "$my_seq" || -z "$ticket_path" || "$ticket_path" == "$minted" ]]; then
@@ -564,7 +582,7 @@ acquire_slot() {
     while true; do
         : > "$wait_out"
         local wrc=0
-        python3 -c "$_SLOT_QUEUE_PY" wait "$FLEET_ROOT/locks" "$pool" "$max_slots" "$timeout_sec" "$start_ts" "$my_seq" "$QUEUE_TICKET_FILE" 7>&- 8>&- 9>&- >"$wait_out" &
+        python3 -c "$_SLOT_QUEUE_PY" wait "$FLEET_ROOT/locks" "$pool" "$max_slots" "$timeout_sec" "$start_ts" "$my_seq" "$QUEUE_TICKET_FILE" "$exclusive" 7>&- 8>&- 9>&- >"$wait_out" &
         ACTIVE_CHILD_PID=$!
         wait "$ACTIVE_CHILD_PID" || wrc=$?
         ACTIVE_CHILD_PID=""
@@ -585,14 +603,61 @@ acquire_slot() {
         local waited="${line#*$'\t'}"
         [[ -n "$slot_idx" ]] || continue
 
+        if [[ "$exclusive" == "1" ]]; then
+            # Acquire every slot 0..max_slots-1 in ascending order non-blocking; release all on any race.
+            local acquired_fds=()
+            local acquired_locks=()
+            local failed=0
+            local i fd lf
+            for (( i = 0; i < max_slots; i++ )); do
+                fd=$(( 9 + i ))
+                lf="$FLEET_ROOT/locks/${pool}-slot-${i}.lock"
+                eval "exec ${fd}<>\"\$lf\""
+                if flock -n "$fd"; then
+                    acquired_fds+=("$fd")
+                    acquired_locks+=("$lf")
+                else
+                    eval "exec ${fd}>&-" 2>/dev/null || true
+                    failed=1
+                    break
+                fi
+            done
+            if (( failed == 0 )); then
+                SLOT_FDS=("${acquired_fds[@]}")
+                SLOT_OWNER_FILES=()
+                local owner_tag="${RUN_ID:-unknown}"
+                (( max_slots > 1 )) && owner_tag="${owner_tag} [exclusive]"
+                for (( i = 0; i < ${#acquired_fds[@]}; i++ )); do
+                    fd="${acquired_fds[$i]}"
+                    lf="${acquired_locks[$i]}"
+                    SLOT_OWNER_FILES+=("${lf}.owner")
+                    python3 -c "$_SLOT_QUEUE_PY" write-owner "$lf" "${lf}.owner" "$$" "$owner_tag" "$fd" 7>&- 8>&-
+                done
+                rm -f "$wait_out" 2>/dev/null || true
+                QUEUE_WAIT_OUT=""
+                rm -f "$QUEUE_TICKET_FILE" 2>/dev/null || true
+                QUEUE_TICKET_FILE=""
+                exec 7>&-
+                QUEUE_TICKET_FD=""
+                echo "[slot] acquired ${pool} exclusive (all ${max_slots} slots, waited ${waited}s, ticket=${my_seq})" >&2
+                return 0
+            fi
+            for (( i = ${#acquired_fds[@]} - 1; i >= 0; i-- )); do
+                eval "exec ${acquired_fds[$i]}>&-" 2>/dev/null || true
+            done
+            sleep 0.05
+            continue
+        fi
+
         local lock_file="$FLEET_ROOT/locks/${pool}-slot-${slot_idx}.lock"
         # Open WITHOUT O_TRUNC so unsuccessful contenders never erase the active holder's metadata.
         exec 9<>"$lock_file"
         if flock -n 9; then
-            SLOT_FD=9
-            SLOT_LOCK_FILE="$lock_file"
-            SLOT_OWNER_FILE="${lock_file}.owner"
-            python3 -c "$_SLOT_QUEUE_PY" write-owner "$lock_file" "$SLOT_OWNER_FILE" "$$" "${RUN_ID:-unknown}" 7>&- 8>&-
+            SLOT_FDS=(9)
+            SLOT_OWNER_FILES=("${lock_file}.owner")
+            local owner_tag="${RUN_ID:-unknown}"
+            [[ "$pool" == "gpu" && "$max_slots" -gt 1 ]] && owner_tag="${owner_tag} [shared]"
+            python3 -c "$_SLOT_QUEUE_PY" write-owner "$lock_file" "${lock_file}.owner" "$$" "$owner_tag" 9 7>&- 8>&-
             # Release our queue ticket ONLY AFTER holding the slot lock and recording owner metadata.
             rm -f "$wait_out" 2>/dev/null || true
             QUEUE_WAIT_OUT=""
@@ -1474,6 +1539,7 @@ PY
         RENDER_MODE="auto"
         SOUND_TEST="0"
         MAX_FPS=""
+        GPU_EXCLUSIVE="0"
         REGEX_LOGS="0"
         OVERRIDE_AGENT_JAR=""
         OVERRIDE_BRIDGE_JAR=""
@@ -1501,6 +1567,7 @@ PY
                 --render) RENDER_MODE="$2"; shift 2 ;;
                 --sound-test) SOUND_TEST="1"; shift ;;
                 --max-fps) MAX_FPS="$2"; shift 2 ;;
+                --gpu-exclusive) GPU_EXCLUSIVE="1"; shift ;;
                 --jvm-arg) JVM_EXTRA+=("$2"); shift 2 ;;
                 --regex) REGEX_LOGS="1"; shift ;;
                 --accept-eula) ACCEPT_EULA="1"; shift ;;
@@ -1517,11 +1584,47 @@ PY
         RUN_ID="${RUN_ID:-cli-$(date -u +%Y%m%dT%H%M%SZ)-$$-$(gen_run_nonce)}"
         claim_run_out_dir "$RUN_ID"
 
+        # Validate --max-fps and resolve effective maxFps before slot acquisition so GPU
+        # shared vs exclusive locking is enforced consistently on the host side too.
+        if [[ -n "$MAX_FPS" ]]; then
+            if ! [[ "$MAX_FPS" =~ ^[0-9]+$ ]] || (( MAX_FPS < 10 || MAX_FPS > 260 )); then
+                echo "invalid --max-fps: $MAX_FPS (expected integer 10..260)" >&2
+                exit 2
+            fi
+        fi
+        EFF_MAX_FPS="$MAX_FPS"
+        if [[ -z "$EFF_MAX_FPS" ]]; then
+            EFF_MAX_FPS="$(python3 - "$SCENARIO" <<'PY'
+import json, sys
+from pathlib import Path
+try:
+    obj = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    opts = obj.get("options") if isinstance(obj, dict) else None
+    val = opts.get("maxFps") if isinstance(opts, dict) else None
+    if isinstance(val, int) and not isinstance(val, bool):
+        print(val)
+except Exception:
+    pass
+PY
+)"
+        fi
+        EFF_GPU_EXCLUSIVE=0
+        if [[ "$GPU_EXCLUSIVE" == "1" || "$RENDER_MODE" != "headless" || ${#PROBE_JARS[@]} -gt 0 || -z "$EFF_MAX_FPS" ]] || (( EFF_MAX_FPS > 120 )); then
+            EFF_GPU_EXCLUSIVE=1
+        fi
+
         # GPU/hardware rendering uses the gpu slot pool; software/lavapipe uses cpu pool if desired
+        GPU_LOCK_MODE="exclusive"
         if [[ "$RENDER_MODE" == "software" ]]; then
-            acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+            GPU_LOCK_MODE="cpu"
+            acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC" 0
+        elif (( EFF_GPU_EXCLUSIVE == 1 )); then
+            GPU_LOCK_MODE="exclusive"
+            EFF_GPU_SLOTS=$(( MAX_GPU_SLOTS > HOST_MAX_GPU_SLOTS ? MAX_GPU_SLOTS : HOST_MAX_GPU_SLOTS ))
+            acquire_slot "gpu" "$EFF_GPU_SLOTS" "$QUEUE_TIMEOUT_SEC" 1
         else
-            acquire_slot "gpu" "$MAX_GPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+            GPU_LOCK_MODE="shared"
+            acquire_slot "gpu" "$MAX_GPU_SLOTS" "$QUEUE_TIMEOUT_SEC" 0
         fi
 
         RUN_TMP="$FLEET_ROOT/tmp/$RUN_ID"
@@ -1672,7 +1775,7 @@ PY
             [[ -n "$FOUND_STDOUT" ]] && cp "$FOUND_STDOUT" "$OUT_DIR/stdout.log" || true
         fi
 
-        python3 - "$OUT_DIR" "$RUN_ID" "$DRV_RC" "$ELAPSED" "$RENDER_MODE" "$ICD" "$CLOT" "$REGEX_LOGS" "$SOUND_TEST" "$MAX_FPS" "$EFF_SCENARIO" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" -- "${EXPECT_SHOTS[@]+"${EXPECT_SHOTS[@]}"}" <<'PY'
+        python3 - "$OUT_DIR" "$RUN_ID" "$DRV_RC" "$ELAPSED" "$RENDER_MODE" "$ICD" "$CLOT" "$REGEX_LOGS" "$SOUND_TEST" "$MAX_FPS" "$EFF_SCENARIO" "$GPU_LOCK_MODE" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" -- "${EXPECT_SHOTS[@]+"${EXPECT_SHOTS[@]}"}" <<'PY'
 import json, os, re, sys
 from pathlib import Path
 
@@ -1687,6 +1790,7 @@ regex_default = bool(int(sys.argv[8]))
 sound_test = bool(int(sys.argv[9]))
 max_fps_arg = sys.argv[10]
 eff_scenario_path = Path(sys.argv[11])
+gpu_lock_mode = sys.argv[12]
 effective_max_fps = int(max_fps_arg) if max_fps_arg else None
 if effective_max_fps is None:
     try:
@@ -1696,7 +1800,7 @@ if effective_max_fps is None:
             effective_max_fps = sc_opts["maxFps"]
     except Exception:
         pass
-rest = sys.argv[12:]
+rest = sys.argv[13:]
 sep1 = rest.index("--")
 expect_logs = [x for x in rest[:sep1] if x]
 rest2 = rest[sep1 + 1:]
@@ -1764,6 +1868,7 @@ result = {
     "vk_icd": vk_icd,
     "sound_test": sound_test,
     "max_fps": effective_max_fps,
+    "gpu_lock_mode": gpu_lock_mode,
     "elapsed_sec": elapsed,
     "exit_code": drv_rc,
     "screenshots": shots,
@@ -2086,6 +2191,7 @@ PY
                 --vanilla-server|--no-agent) VANILLA_SERVER="1"; shift ;;
                 --sound-test) SOUND_TEST="1"; shift ;;
                 --max-fps) MAX_FPS="$2"; shift 2 ;;
+                --gpu-exclusive) GPU_EXCLUSIVE="1"; shift ;;
                 --accept-eula) ACCEPT_EULA="1"; shift ;;
                 --regex) REGEX_LOGS="1"; shift ;;
                 --client) MP_CLIENTS+=("$2"); shift 2 ;;
@@ -2110,9 +2216,10 @@ PY
         claim_run_out_dir "$RUN_ID"
 
         if [[ "$RENDER_MODE" == "software" ]]; then
-            acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+            acquire_slot "cpu" "$MAX_CPU_SLOTS" "$QUEUE_TIMEOUT_SEC" 0
         else
-            acquire_slot "gpu" "$MAX_GPU_SLOTS" "$QUEUE_TIMEOUT_SEC"
+            EFF_GPU_SLOTS=$(( MAX_GPU_SLOTS > HOST_MAX_GPU_SLOTS ? MAX_GPU_SLOTS : HOST_MAX_GPU_SLOTS ))
+            acquire_slot "gpu" "$EFF_GPU_SLOTS" "$QUEUE_TIMEOUT_SEC" 1
         fi
 
         RUN_TMP="$FLEET_ROOT/tmp/$RUN_ID"

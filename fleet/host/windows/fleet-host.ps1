@@ -64,6 +64,7 @@ param(
   [switch]$AllowInputWrite,
   [switch]$SoundTest,
   [int]$MaxFps = 0,
+  [switch]$GpuExclusive,
   [switch]$RegexLogs,
   [switch]$DryRun
 )
@@ -73,6 +74,10 @@ $ProgressPreference = "SilentlyContinue"
 
 $hostCfgPath = Join-Path $FleetRoot "host.json"
 $hostCfg = if (Test-Path $hostCfgPath) { Get-Content -Raw $hostCfgPath | ConvertFrom-Json } else { $null }
+$HostMaxCpuSlots = if ($hostCfg -and $hostCfg.max_parallel_cpu) { [int]$hostCfg.max_parallel_cpu } else { 2 }
+$HostMaxGpuSlots = if ($hostCfg -and $hostCfg.max_parallel_gpu) { [int]$hostCfg.max_parallel_gpu } else { 1 }
+if (-not $PSBoundParameters.ContainsKey("MaxCpuSlots")) { $MaxCpuSlots = $HostMaxCpuSlots }
+if (-not $PSBoundParameters.ContainsKey("MaxGpuSlots")) { $MaxGpuSlots = $HostMaxGpuSlots }
 
 $MarrowRuntimeDir = if ($MarrowRuntimeDirOverride) { $MarrowRuntimeDirOverride } elseif ($hostCfg -and $hostCfg.marrow_runtime_dir) { $hostCfg.marrow_runtime_dir } else { Join-Path $FleetRoot "runtime\0.3.22" }
 $PrismDir         = if ($hostCfg -and $hostCfg.prism_dir)          { $hostCfg.prism_dir }          else { Join-Path $FleetRoot "mc-cache\prism" }
@@ -211,7 +216,7 @@ function Get-TicketSeq([string]$FileName) {
   return [int64]0
 }
 
-function Acquire-Slot([string]$Pool, [int]$MaxSlots, [int]$Timeout, [string]$Tag) {
+function Acquire-Slot([string]$Pool, [int]$MaxSlots, [int]$Timeout, [string]$Tag, [bool]$Exclusive = $false) {
   if ($MaxSlots -lt 1) { $MaxSlots = 1 }
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $locksDir = Join-Path $FleetRoot "locks"
@@ -263,6 +268,7 @@ function Acquire-Slot([string]$Pool, [int]$MaxSlots, [int]$Timeout, [string]$Tag
       run_id      = $Tag
       pool        = $Pool
       max_slots   = $MaxSlots
+      exclusive   = [bool]$Exclusive
       enqueued_at = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
     } | ConvertTo-Json -Compress) + "`n"
     $tBytes = [System.Text.Encoding]::UTF8.GetBytes($ticketMeta)
@@ -318,6 +324,72 @@ function Acquire-Slot([string]$Pool, [int]$MaxSlots, [int]$Timeout, [string]$Tag
         [void]$olderLive.Add($omax)
       }
 
+      if ($Exclusive) {
+        if ($olderLive.Count -eq 0) {
+          $acquiredStreams = New-Object System.Collections.ArrayList
+          $acquiredLocks = New-Object System.Collections.ArrayList
+          $allOk = $true
+          for ($i = 0; $i -lt $MaxSlots; $i++) {
+            $lockPath = Join-Path $locksDir "$Pool-slot-$i.lock"
+            try {
+              $fs = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+              [void]$acquiredStreams.Add($fs)
+              [void]$acquiredLocks.Add($lockPath)
+            } catch {
+              $allOk = $false
+              break
+            }
+          }
+          if ($allOk) {
+            $tsUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $ownerTag = if ($MaxSlots -gt 1) { "$Tag [exclusive]" } else { $Tag }
+            $ownerLine = "$PID $tsUtc $ownerTag`n"
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($ownerLine)
+            $ownerPaths = New-Object System.Collections.ArrayList
+            for ($i = 0; $i -lt $acquiredStreams.Count; $i++) {
+              $fs = $acquiredStreams[$i]
+              $lp = $acquiredLocks[$i]
+              $fs.SetLength(0)
+              $fs.Write($bytes, 0, $bytes.Length)
+              $fs.Flush()
+              $op = "$lp.owner"
+              $tmpOwner = "$op.$PID.tmp"
+              Write-Utf8NoBom $tmpOwner $ownerLine
+              Move-Item -LiteralPath $tmpOwner -Destination $op -Force
+              [void]$ownerPaths.Add($op)
+            }
+            if ($ticketFs) {
+              $ticketFs.Close()
+              $ticketFs = $null
+            }
+            if ($ticketPath) {
+              Remove-Item -LiteralPath $ticketPath -Force -ErrorAction SilentlyContinue
+              $ticketPath = ""
+            }
+            $waitedSec = [int]$sw.Elapsed.TotalSeconds
+            [Console]::Error.WriteLine("[slot] acquired $Pool exclusive (all $MaxSlots slots, waited ${waitedSec}s, ticket=$mySeq)")
+            $handle = [PSCustomObject]@{
+              Streams    = @($acquiredStreams)
+              OwnerPaths = @($ownerPaths)
+            }
+            $handle | Add-Member -MemberType ScriptMethod -Name Close -Value {
+              foreach ($op in $this.OwnerPaths) {
+                if ($op) { Remove-Item -LiteralPath $op -Force -ErrorAction SilentlyContinue }
+              }
+              $this.OwnerPaths = @()
+              foreach ($st in $this.Streams) {
+                if ($st) { try { $st.Close() } catch {} }
+              }
+              $this.Streams = @()
+            }
+            return $handle
+          } else {
+            for ($j = $acquiredStreams.Count - 1; $j -ge 0; $j--) {
+              try { $acquiredStreams[$j].Close() } catch {}
+            }
+          }
+        }
+      } else {
       for ($i = 0; $i -lt $MaxSlots; $i++) {
         # Reserve slot $i for any older live waiter that can also use slot $i.
         $blockedByOlder = $false
@@ -330,7 +402,8 @@ function Acquire-Slot([string]$Pool, [int]$MaxSlots, [int]$Timeout, [string]$Tag
         try {
           $fs = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
           $tsUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-          $ownerLine = "$PID $tsUtc $Tag`n"
+          $ownerTag = if ($Pool -eq "gpu" -and $MaxSlots -gt 1) { "$Tag [shared]" } else { $Tag }
+          $ownerLine = "$PID $tsUtc $ownerTag`n"
           $bytes = [System.Text.Encoding]::UTF8.GetBytes($ownerLine)
           $fs.SetLength(0)
           $fs.Write($bytes, 0, $bytes.Length)
@@ -372,6 +445,7 @@ function Acquire-Slot([string]$Pool, [int]$MaxSlots, [int]$Timeout, [string]$Tag
         } catch {
           # Slot currently held
         }
+      }
       }
 
       $waitedSec = [int]$sw.Elapsed.TotalSeconds
@@ -1071,7 +1145,34 @@ motd=marrow-fleet $RunId
     $slotFs = $null
     $tmpDir = Join-Path $FleetRoot "tmp\$RunId"
     try {
-      $slotFs = Acquire-Slot "gpu" $MaxGpuSlots $QueueTimeoutSec $RunId
+      $effectiveMaxFps = $null
+      if ($MaxFps -ne 0) {
+        if ($MaxFps -lt 10 -or $MaxFps -gt 260) {
+          throw "Invalid -MaxFps: $MaxFps (expected integer 10..260)"
+        }
+        $effectiveMaxFps = [int]$MaxFps
+      } else {
+        try {
+          $scProbe = Get-Content -Raw -LiteralPath $Scenario | ConvertFrom-Json
+          if ($null -ne $scProbe.PSObject.Properties["options"] -and $null -ne $scProbe.options -and $null -ne $scProbe.options.PSObject.Properties["maxFps"] -and $null -ne $scProbe.options.maxFps) {
+            $effectiveMaxFps = [int]$scProbe.options.maxFps
+          }
+        } catch {}
+      }
+
+      $effGpuExclusive = [bool]$GpuExclusive -or ($RenderMode -ne "headless") -or ($ProbeJars.Count -gt 0) -or ($null -eq $effectiveMaxFps) -or ($effectiveMaxFps -gt 120)
+      $gpuLockMode = "exclusive"
+      if ($RenderMode -eq "software") {
+        $gpuLockMode = "cpu"
+        $slotFs = Acquire-Slot "cpu" $MaxCpuSlots $QueueTimeoutSec $RunId $false
+      } elseif ($effGpuExclusive) {
+        $gpuLockMode = "exclusive"
+        $effGpuSlots = [Math]::Max($MaxGpuSlots, $HostMaxGpuSlots)
+        $slotFs = Acquire-Slot "gpu" $effGpuSlots $QueueTimeoutSec $RunId $true
+      } else {
+        $gpuLockMode = "shared"
+        $slotFs = Acquire-Slot "gpu" $MaxGpuSlots $QueueTimeoutSec $RunId $false
+      }
       New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
       $agentPort = Get-FreeTcpPort
 
@@ -1080,13 +1181,6 @@ motd=marrow-fleet $RunId
 
       $effScenario = $Scenario
       $soundWav = ""
-      $effectiveMaxFps = $null
-      if ($MaxFps -ne 0) {
-        if ($MaxFps -lt 10 -or $MaxFps -gt 260) {
-          throw "Invalid -MaxFps: $MaxFps (expected integer 10..260)"
-        }
-        $effectiveMaxFps = [int]$MaxFps
-      }
       if ($SoundTest -or $MaxFps -gt 0) {
         $effScenario = Join-Path $tmpDir "scenario-overlay.json"
         if ($SoundTest) { $soundWav = Join-Path $tmpDir "sound-test.wav" }
@@ -1107,17 +1201,8 @@ motd=marrow-fleet $RunId
         }
         if ($MaxFps -gt 0) {
           $scObj.options | Add-Member -MemberType NoteProperty -Name "maxFps" -Value ([int]$MaxFps) -Force
-        } elseif ($null -ne $scObj.options.PSObject.Properties["maxFps"] -and $null -ne $scObj.options.maxFps) {
-          try { $effectiveMaxFps = [int]$scObj.options.maxFps } catch {}
         }
         Write-Utf8NoBom $effScenario ($scObj | ConvertTo-Json -Depth 20)
-      } else {
-        try {
-          $scProbe = Get-Content -Raw -LiteralPath $Scenario | ConvertFrom-Json
-          if ($null -ne $scProbe.PSObject.Properties["options"] -and $null -ne $scProbe.options -and $null -ne $scProbe.options.PSObject.Properties["maxFps"] -and $null -ne $scProbe.options.maxFps) {
-            $effectiveMaxFps = [int]$scProbe.options.maxFps
-          }
-        } catch {}
       }
 
       $argsList = @(
@@ -1221,6 +1306,7 @@ motd=marrow-fleet $RunId
         render_mode        = $RenderMode
         sound_test         = [bool]$SoundTest
         max_fps            = $effectiveMaxFps
+        gpu_lock_mode      = $gpuLockMode
         elapsed_sec        = $elapsed
         exit_code          = $drvRc
         screenshots        = $shots
@@ -1442,7 +1528,8 @@ motd=marrow-fleet $RunId
     $slotFs = $null
     $tmpDir = Join-Path $FleetRoot "tmp\$RunId"
     try {
-      $slotFs = Acquire-Slot "gpu" $MaxGpuSlots $QueueTimeoutSec $RunId
+      $effGpuSlots = [Math]::Max($MaxGpuSlots, $HostMaxGpuSlots)
+      $slotFs = if ($RenderMode -eq "software") { Acquire-Slot "cpu" $MaxCpuSlots $QueueTimeoutSec $RunId $false } else { Acquire-Slot "gpu" $effGpuSlots $QueueTimeoutSec $RunId $true }
       $effAgent = if ($AgentJar) { $AgentJar } else { $MarrowAgentJar }
       $effBridge = if ($BridgeJar) { $BridgeJar } else { $MarrowBridgeJar }
       $mpArgs = @(

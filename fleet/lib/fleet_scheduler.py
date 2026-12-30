@@ -24,6 +24,7 @@ class FleetJob:
     client_allow_input_write: bool = False
     sound_test: bool = False
     max_fps: int | None = None
+    gpu_exclusive: bool = True
     scenario: str | None = None
     render: str = "auto"
     timeout_sec: int = 180
@@ -166,8 +167,53 @@ def execute_jobs(
     def run_group(key: tuple[str, str], group_jobs: list[FleetJob]) -> list[JobOutcome]:
         cap = caps[key]
         t_submit = time.monotonic()
-        if cap == 1:
+        if cap == 1 or len(group_jobs) == 1:
             return [run_wrapped(j, t_submit) for j in group_jobs]
+
+        # For GPU pools with cap > 1, honor per-job shared vs exclusive locking in strict
+        # submission (FIFO) order so exclusive jobs never share the GPU or starve.
+        if key[1] == "gpu" and any(j.gpu_exclusive for j in group_jobs):
+            cond = threading.Condition()
+            queue = list(group_jobs)
+            in_flight = 0
+            exclusive_active = False
+            out_map: dict[str, JobOutcome] = {}
+            threads: list[threading.Thread] = []
+
+            def worker(job: FleetJob) -> None:
+                nonlocal in_flight, exclusive_active
+                try:
+                    o = run_wrapped(job, t_submit)
+                    with cond:
+                        out_map[job.job_id] = o
+                finally:
+                    with cond:
+                        in_flight -= 1
+                        if job.gpu_exclusive:
+                            exclusive_active = False
+                        cond.notify_all()
+
+            with cond:
+                while queue:
+                    nxt = queue[0]
+                    if nxt.gpu_exclusive:
+                        while in_flight > 0:
+                            cond.wait()
+                        queue.pop(0)
+                        in_flight += 1
+                        exclusive_active = True
+                    else:
+                        while exclusive_active or in_flight >= cap:
+                            cond.wait()
+                        queue.pop(0)
+                        in_flight += 1
+                    t = threading.Thread(target=worker, args=(nxt,), daemon=True)
+                    threads.append(t)
+                    t.start()
+            for t in threads:
+                t.join()
+            return [out_map[j.job_id] for j in group_jobs]
+
         out_map: dict[str, JobOutcome] = {}
         with ThreadPoolExecutor(max_workers=min(cap, len(group_jobs))) as gpool:
             futs = {gpool.submit(run_wrapped, j, t_submit): j for j in group_jobs}

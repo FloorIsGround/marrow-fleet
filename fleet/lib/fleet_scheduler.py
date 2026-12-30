@@ -20,6 +20,8 @@ class FleetJob:
     mod_source: str | None = None
     client_mod_source: str | None = None
     registry_build: bool = False
+    allow_input_write: bool = False
+    client_allow_input_write: bool = False
     scenario: str | None = None
     render: str = "auto"
     timeout_sec: int = 180

@@ -738,6 +738,40 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _resolve_build_mode(registry_build: bool, allow_input_write: bool) -> str:
+    if allow_input_write and not registry_build:
+        raise ValueError("--allow-input-write requires --registry-build")
+    if not registry_build:
+        return "default"
+    return "registry-inputwrite" if allow_input_write else "registry"
+
+
+def _build_mode_suffix(build_mode: str) -> str:
+    if build_mode == "default":
+        return ""
+    if build_mode == "registry":
+        return "-registry"
+    if build_mode == "registry-inputwrite":
+        return "-registry-inputwrite"
+    raise ValueError(f"Unknown build mode: {build_mode!r}")
+
+
+def _job_mod_build_mode(job: FleetJob) -> str:
+    return _resolve_build_mode(bool(job.registry_build), bool(job.allow_input_write))
+
+
+def _job_client_mod_build_mode(job: FleetJob) -> str:
+    if job.client_allow_input_write:
+        if not job.registry_build:
+            raise ValueError("--client-allow-input-write requires --registry-build")
+        if job.kind != "multiplayer" or not job.client_mod_source or job.client_mod_source == "none":
+            raise ValueError(
+                "--client-allow-input-write requires --kind multiplayer with a separate --client-mod <source-dir>"
+            )
+        return "registry-inputwrite"
+    return _resolve_build_mode(bool(job.registry_build), bool(job.allow_input_write))
+
+
 def ensure_linux_clot(
     cfg: FleetConfig,
     mod_path: Path,
@@ -745,8 +779,10 @@ def ensure_linux_clot(
     target_cpu: str | None = None,
     runtime_id: str | None = None,
     registry_build: bool = False,
+    allow_input_write: bool = False,
 ) -> Path:
-    """Compile (or reuse cached) Linux x86_64 .clot on the local controller host, optionally targeting target_cpu, runtime_id, and registry_build."""
+    """Compile (or reuse cached) Linux x86_64 .clot on the local controller host, optionally targeting target_cpu, runtime_id, and strict registry build options."""
+    build_mode = _resolve_build_mode(registry_build, allow_input_write)
     local_host = cfg.controller_host
     cache_dir = Path(local_host.resolved_fleet_root) / "cache" / "clots"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -771,7 +807,7 @@ def ensure_linux_clot(
 
     cpu_tag = target_cpu or "x86-64-v3"
     eff_rt = runtime_id or cfg.marrow_version
-    mode_suffix = "-registry" if registry_build else ""
+    mode_suffix = _build_mode_suffix(build_mode)
     cached = cache_dir / f"{mod_path.name}-{src_hash}-{eff_rt}-linux-{cpu_tag}{mode_suffix}.clot"
     if cached.exists() and cached.stat().st_size > 0:
         log(f"[build/linux-{cpu_tag}{mode_suffix}] cache hit: {cached.name}")
@@ -835,6 +871,8 @@ def ensure_linux_clot(
         ]
         if registry_build:
             cmd += ["--no-export-content", "--sandbox", "--check-sides"]
+            if allow_input_write:
+                cmd.append("--allow-input-write")
         log(f"[build/linux-{cpu_tag}{mode_suffix}] compiling {mod_path.name} with marrow {eff_rt} + blood {cfg.blood_version}...")
         proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
         if proc.returncode != 0 or not tmp_clot.exists():
@@ -858,8 +896,10 @@ def ensure_host_clot(
     linux_clot: Path | None,
     runtime_id: str | None = None,
     registry_build: bool = False,
+    allow_input_write: bool = False,
 ) -> str:
     """Return remote path to OS-native compiled .clot on host."""
+    build_mode = _resolve_build_mode(registry_build, allow_input_write)
     if not host.is_windows:
         assert linux_clot is not None
         if host.transport == "local":
@@ -899,7 +939,7 @@ def ensure_host_clot(
     if registry_build and not mod_path.is_dir():
         raise ValueError(f"--registry-build requires an unpacked mod source directory: {mod_path}")
 
-    mode_suffix = "-registry" if registry_build else ""
+    mode_suffix = _build_mode_suffix(build_mode)
     remote_name = f"{mod_path.name}-{src_hash}-{eff_rt}-win{mode_suffix}.clot"
     remote_clot = f"{host.fleet_root}\\cache\\clots\\{remote_name}"
     chk = run_windows_ps(host, f"if ((Test-Path '{remote_clot}') -and ((Get-Item '{remote_clot}').Length -gt 0)) {{ exit 0 }} else {{ exit 1 }}")
@@ -912,11 +952,13 @@ def ensure_host_clot(
     push_dir_tar(host, mod_path, remote_src)
     rt_flag = f"-MarrowRuntimeDirOverride '{host.runtime_dir_for(runtime_id)}' " if runtime_id else ""
     reg_flag = "-RegistryBuild " if registry_build else ""
+    aiw_flag = "-AllowInputWrite " if allow_input_write else ""
     ps = (
         f"& '{host.fleet_root}\\bin\\fleet-host.ps1' compile "
         f"-FleetRoot '{host.fleet_root}' "
         f"{rt_flag}"
         f"{reg_flag}"
+        f"{aiw_flag}"
         f"-SrcDir '{remote_src}' "
         f"-OutClot '{remote_clot}' "
         f"-McVersion '{cfg.mc_version}'"
@@ -1065,7 +1107,7 @@ def run_single_job(
     cfg: FleetConfig,
     job: FleetJob,
     batch_out_dir: Path,
-    clot_by_host: dict[tuple[str, str, str, bool], str],
+    clot_by_host: dict[tuple[str, str, str, str], str],
     scenario_by_host: dict[tuple[str, str], str],
     jar_by_host: dict[tuple[str, str], str],
     config_by_host: dict[tuple[str, str], str] | None = None,
@@ -1074,7 +1116,9 @@ def run_single_job(
     local_job_dir = batch_out_dir / host.name / job.job_id
     local_job_dir.mkdir(parents=True, exist_ok=True)
     eff_rt = job.marrow_runtime or cfg.marrow_version
-    remote_clot = clot_by_host.get((host.name, job.mod_source or "", eff_rt, job.registry_build), "")
+    mod_mode = _job_mod_build_mode(job)
+    client_mod_mode = _job_client_mod_build_mode(job)
+    remote_clot = clot_by_host.get((host.name, job.mod_source or "", eff_rt, mod_mode), "")
     remote_scenario = scenario_by_host.get((host.name, job.scenario or ""), "")
     remote_agent_jar = jar_by_host.get((host.name, job.agent_jar or ""), "")
     remote_bridge_jar = jar_by_host.get((host.name, job.bridge_jar or ""), "")
@@ -1115,7 +1159,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 cmd_parts.append("--no-client-clot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, client_mod_mode), "")
                 if remote_client_clot:
                     cmd_parts += ["--client-clot", remote_client_clot]
             if remote_agent_jar:
@@ -1154,7 +1198,7 @@ def run_single_job(
                     if pmod == "none":
                         rph["clot"] = ""
                     elif pmod:
-                        rph["clot"] = clot_by_host[(host.name, pmod, eff_rt, job.registry_build)]
+                        rph["clot"] = clot_by_host[(host.name, pmod, eff_rt, mod_mode)]
                     if ph.get("prev_stop_mode"):
                         rph["prev_stop_mode"] = ph["prev_stop_mode"]
                     resolved_phases.append(rph)
@@ -1172,7 +1216,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 cmd_parts.append("--no-client-clot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, client_mod_mode), "")
                 if remote_client_clot:
                     cmd_parts += ["--client-clot", remote_client_clot]
             if remote_agent_jar:
@@ -1206,7 +1250,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 cmd_parts.append("--no-client-clot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, client_mod_mode), "")
                 if remote_client_clot:
                     cmd_parts += ["--client-clot", remote_client_clot]
             if remote_agent_jar:
@@ -1254,7 +1298,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 cmd_parts.append("--no-client-clot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, client_mod_mode), "")
                 if remote_client_clot:
                     cmd_parts += ["--client-clot", remote_client_clot]
             if remote_agent_jar:
@@ -1312,7 +1356,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 ps_args.append("-NoClientClot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, client_mod_mode), "")
                 if remote_client_clot:
                     ps_args.append(f"-ClientClot '{remote_client_clot}'")
             if remote_agent_jar:
@@ -1438,7 +1482,7 @@ def run_single_job(
                     if pmod == "none":
                         rph["clot"] = ""
                     elif pmod:
-                        rph["clot"] = clot_by_host[(host.name, pmod, eff_rt, job.registry_build)]
+                        rph["clot"] = clot_by_host[(host.name, pmod, eff_rt, mod_mode)]
                     if ph.get("prev_stop_mode"):
                         rph["prev_stop_mode"] = ph["prev_stop_mode"]
                     resolved_phases.append(rph)
@@ -1538,7 +1582,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 ps_args.append("-NoClientClot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, client_mod_mode), "")
                 if remote_client_clot:
                     ps_args.append(f"-ClientClot '{remote_client_clot}'")
             if remote_agent_jar:
@@ -1626,79 +1670,84 @@ def prepare_artifacts_for_jobs(
     cfg: FleetConfig,
     jobs: list[FleetJob],
 ) -> tuple[
-    dict[tuple[str, str, str, bool], str],
+    dict[tuple[str, str, str, str], str],
     dict[tuple[str, str], str],
     dict[tuple[str, str], str],
     dict[tuple[str, str], str],
 ]:
     """Build/cache .clot artifacts (keyed by runtime and build mode) and push scenarios, JARs, and mod configs once per unique (host, path)."""
-    clot_by_host: dict[tuple[str, str, str, bool], str] = {}
+    clot_by_host: dict[tuple[str, str, str, str], str] = {}
     scenario_by_host: dict[tuple[str, str], str] = {}
     jar_by_host: dict[tuple[str, str], str] = {}
     config_by_host: dict[tuple[str, str], str] = {}
 
-    unique_mod_rts_set: set[tuple[str, str, bool]] = set()
+    unique_mod_rts_set: set[tuple[str, str, str]] = set()
     for j in jobs:
         eff_rt = j.marrow_runtime or cfg.marrow_version
-        reg = bool(j.registry_build)
+        mod_mode = _job_mod_build_mode(j)
+        client_mod_mode = _job_client_mod_build_mode(j)
         if j.mod_source:
-            unique_mod_rts_set.add((j.mod_source, eff_rt, reg))
+            unique_mod_rts_set.add((j.mod_source, eff_rt, mod_mode))
         if j.client_mod_source and j.client_mod_source != "none":
-            unique_mod_rts_set.add((j.client_mod_source, eff_rt, reg))
+            unique_mod_rts_set.add((j.client_mod_source, eff_rt, client_mod_mode))
         for ph in j.restart_phases:
             pmod = ph.get("mod")
             if pmod and pmod != "none":
-                unique_mod_rts_set.add((pmod, eff_rt, reg))
+                unique_mod_rts_set.add((pmod, eff_rt, mod_mode))
     unique_mod_rts = sorted(unique_mod_rts_set)
-    linux_clots: dict[tuple[str, str, bool, str | None], Path] = {}
+    linux_clots: dict[tuple[str, str, str, str | None], Path] = {}
     mod_hashes: dict[tuple[str, str], str] = {}
 
-    linux_cpus_by_mod_rt: dict[tuple[str, str, bool], set[str | None]] = {}
+    linux_cpus_by_mod_rt: dict[tuple[str, str, str], set[str | None]] = {}
     for j in jobs:
         if not j.host.is_windows:
             eff_rt = j.marrow_runtime or cfg.marrow_version
-            reg = bool(j.registry_build)
+            mod_mode = _job_mod_build_mode(j)
+            client_mod_mode = _job_client_mod_build_mode(j)
             if j.mod_source:
-                linux_cpus_by_mod_rt.setdefault((j.mod_source, eff_rt, reg), set()).add(j.host.blood_cpu)
+                linux_cpus_by_mod_rt.setdefault((j.mod_source, eff_rt, mod_mode), set()).add(j.host.blood_cpu)
             if j.client_mod_source and j.client_mod_source != "none":
-                linux_cpus_by_mod_rt.setdefault((j.client_mod_source, eff_rt, reg), set()).add(j.host.blood_cpu)
+                linux_cpus_by_mod_rt.setdefault((j.client_mod_source, eff_rt, client_mod_mode), set()).add(j.host.blood_cpu)
             for ph in j.restart_phases:
                 pmod = ph.get("mod")
                 if pmod and pmod != "none":
-                    linux_cpus_by_mod_rt.setdefault((pmod, eff_rt, reg), set()).add(j.host.blood_cpu)
+                    linux_cpus_by_mod_rt.setdefault((pmod, eff_rt, mod_mode), set()).add(j.host.blood_cpu)
 
-    for mod_str, eff_rt, reg in unique_mod_rts:
+    for mod_str, eff_rt, bmode in unique_mod_rts:
         mp = Path(mod_str).resolve()
         if not mp.exists():
             raise FileNotFoundError(f"Mod path not found: {mp}")
-        if reg and (not mp.is_dir() or mp.suffix == ".clot"):
+        is_reg = bmode != "default"
+        is_aiw = bmode == "registry-inputwrite"
+        if is_reg and (not mp.is_dir() or mp.suffix == ".clot"):
             raise ValueError(f"--registry-build requires an unpacked mod source directory, not a prebuilt .clot file: {mp}")
         if (mod_str, eff_rt) not in mod_hashes:
             mod_hashes[(mod_str, eff_rt)] = compute_source_hash(mp, eff_rt, cfg.blood_version)
         sh = mod_hashes[(mod_str, eff_rt)]
         rt_arg = None if eff_rt == cfg.marrow_version else eff_rt
-        for cpu in sorted(linux_cpus_by_mod_rt.get((mod_str, eff_rt, reg), set()), key=lambda x: x or ""):
-            linux_clots[(mod_str, eff_rt, reg, cpu)] = ensure_linux_clot(
-                cfg, mp, sh, target_cpu=cpu, runtime_id=rt_arg, registry_build=reg
+        for cpu in sorted(linux_cpus_by_mod_rt.get((mod_str, eff_rt, bmode), set()), key=lambda x: x or ""):
+            linux_clots[(mod_str, eff_rt, bmode, cpu)] = ensure_linux_clot(
+                cfg, mp, sh, target_cpu=cpu, runtime_id=rt_arg, registry_build=is_reg, allow_input_write=is_aiw
             )
 
     # Distribute clots, scenarios, and JARs in parallel per host
     hosts_map = {j.host.name: j.host for j in jobs}
-    host_mods: dict[str, set[tuple[str, str, bool]]] = {h: set() for h in hosts_map}
+    host_mods: dict[str, set[tuple[str, str, str]]] = {h: set() for h in hosts_map}
     host_scenarios: dict[str, set[str]] = {h: set() for h in hosts_map}
     host_jars: dict[str, set[str]] = {h: set() for h in hosts_map}
     host_configs: dict[str, set[str]] = {h: set() for h in hosts_map}
     for j in jobs:
         eff_rt = j.marrow_runtime or cfg.marrow_version
-        reg = bool(j.registry_build)
+        mod_mode = _job_mod_build_mode(j)
+        client_mod_mode = _job_client_mod_build_mode(j)
         if j.mod_source:
-            host_mods[j.host.name].add((j.mod_source, eff_rt, reg))
+            host_mods[j.host.name].add((j.mod_source, eff_rt, mod_mode))
         if j.client_mod_source and j.client_mod_source != "none":
-            host_mods[j.host.name].add((j.client_mod_source, eff_rt, reg))
+            host_mods[j.host.name].add((j.client_mod_source, eff_rt, client_mod_mode))
         for ph in j.restart_phases:
             pmod = ph.get("mod")
             if pmod and pmod != "none":
-                host_mods[j.host.name].add((pmod, eff_rt, reg))
+                host_mods[j.host.name].add((pmod, eff_rt, mod_mode))
         if j.scenario:
             host_scenarios[j.host.name].add(j.scenario)
         for _cname, csc in j.mp_clients:
@@ -1719,19 +1768,22 @@ def prepare_artifacts_for_jobs(
 
     def sync_host(hname: str) -> None:
         host = hosts_map[hname]
-        for mod_str, eff_rt, reg in sorted(host_mods[hname]):
+        for mod_str, eff_rt, bmode in sorted(host_mods[hname]):
             mp = Path(mod_str).resolve()
             rt_arg = None if eff_rt == cfg.marrow_version else eff_rt
+            is_reg = bmode != "default"
+            is_aiw = bmode == "registry-inputwrite"
             remote_clot = ensure_host_clot(
                 cfg,
                 host,
                 mp,
                 mod_hashes[(mod_str, eff_rt)],
-                linux_clots.get((mod_str, eff_rt, reg, host.blood_cpu)),
+                linux_clots.get((mod_str, eff_rt, bmode, host.blood_cpu)),
                 runtime_id=rt_arg,
-                registry_build=reg,
+                registry_build=is_reg,
+                allow_input_write=is_aiw,
             )
-            clot_by_host[(hname, mod_str, eff_rt, reg)] = remote_clot
+            clot_by_host[(hname, mod_str, eff_rt, bmode)] = remote_clot
         for sc_str in sorted(host_scenarios[hname]):
             sp = Path(sc_str).resolve()
             if not sp.exists():
@@ -2318,6 +2370,16 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
     if "all" in kinds:
         kinds = ["server", "client", "fuzz"]
 
+    if args.allow_input_write and not args.registry_build:
+        raise ValueError("--allow-input-write requires --registry-build")
+    if args.client_allow_input_write:
+        if not args.registry_build:
+            raise ValueError("--client-allow-input-write requires --registry-build")
+        if "multiplayer" not in kinds or not args.client_mod or args.client_mod.strip().lower() == "none":
+            raise ValueError(
+                "--client-allow-input-write requires --kind multiplayer with a separate --client-mod <source-dir>"
+            )
+
     scenarios = args.scenario or [_default_smoke_scenario()]
     mods: list[str | None] = args.mod if args.mod else [None]
     parsed_mod_configs = [_parse_mod_config_spec(mc) for mc in (args.mod_config or [])]
@@ -2345,6 +2407,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                     pool=pool,
                                     mod_source=mod_src,
                                     registry_build=bool(args.registry_build),
+                                    allow_input_write=bool(args.allow_input_write),
                                     scenario=sc,
                                     render=eff_render,
                                     timeout_sec=args.timeout,
@@ -2381,6 +2444,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 pool="cpu",
                                 mod_source=mod_src,
                                 registry_build=bool(args.registry_build),
+                                allow_input_write=bool(args.allow_input_write),
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
                                 forbid_logs=args.forbid_log or [],
@@ -2420,6 +2484,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 pool="cpu",
                                 mod_source=mod_src,
                                 registry_build=bool(args.registry_build),
+                                allow_input_write=bool(args.allow_input_write),
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
                                 forbid_logs=args.forbid_log or [],
@@ -2462,6 +2527,8 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 mod_source=mod_src,
                                 client_mod_source=client_mod_src,
                                 registry_build=bool(args.registry_build),
+                                allow_input_write=bool(args.allow_input_write),
+                                client_allow_input_write=bool(args.client_allow_input_write),
                                 render=eff_render,
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
@@ -2506,6 +2573,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 pool="cpu",
                                 mod_source=mod_src,
                                 registry_build=bool(args.registry_build),
+                                allow_input_write=bool(args.allow_input_write),
                                 timeout_sec=args.timeout,
                                 fuzz_runs=args.fuzz_runs,
                                 fuzz_steps=args.fuzz_steps,
@@ -2605,6 +2673,17 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
         render = entry.get("render", cfg.defaults.get("render", "auto"))
         instances = int(entry.get("instances", 1))
         entry_registry_build = bool(entry.get("registry_build", data.get("registry_build", False)))
+        entry_allow_input_write = bool(entry.get("allow_input_write", data.get("allow_input_write", False)))
+        entry_client_allow_input_write = bool(entry.get("client_allow_input_write", data.get("client_allow_input_write", False)))
+        if entry_allow_input_write and not entry_registry_build:
+            raise ValueError(f"matrix job '{entry.get('name') or i}': allow_input_write requires registry_build=true")
+        if entry_client_allow_input_write:
+            if not entry_registry_build:
+                raise ValueError(f"matrix job '{entry.get('name') or i}': client_allow_input_write requires registry_build=true")
+            if kind != "multiplayer" or not client_mod_src or client_mod_src == "none":
+                raise ValueError(
+                    f"matrix job '{entry.get('name') or i}': client_allow_input_write requires kind='multiplayer' with a separate client_mod source directory"
+                )
         name = entry.get("name") or f"job{i}-{kind}"
         for host in entry_hosts:
             eff_render = host.default_render if render == "auto" else render
@@ -2620,6 +2699,8 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         mod_source=mod_src,
                         client_mod_source=client_mod_src,
                         registry_build=entry_registry_build,
+                        allow_input_write=entry_allow_input_write,
+                        client_allow_input_write=entry_client_allow_input_write,
                         scenario=scenario,
                         render=eff_render,
                         timeout_sec=int(entry.get("timeout_sec", cfg.defaults.get("timeout_sec", 180))),
@@ -2745,6 +2826,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--mod", action="append", help="Mod directory or prebuilt .clot (repeatable; omit for vanilla+Marrow)")
     pr.add_argument("--client-mod", default=None, help="Multiplayer mode: separate mod directory or prebuilt .clot for clients (or 'none' for vanilla clients; default inherits --mod)")
     pr.add_argument("--registry-build", action="store_true", help="Compile source directories in strict registry mode (marrow fuse --compile --release --no-export-content --sandbox --check-sides) with a distinct cache key; rejects prebuilt .clot inputs")
+    pr.add_argument("--allow-input-write", action="store_true", help="With --registry-build: pass --allow-input-write (permits reviewed .InputWrite/.MenuWrite) with a distinct -registry-inputwrite cache key")
+    pr.add_argument("--client-allow-input-write", action="store_true", help="Multiplayer mode with --registry-build: pass --allow-input-write ONLY for --client-mod, leaving server --mod at strict default denial")
     pr.add_argument("--hosts", default="all", help="Comma-separated host names from fleet.json (or 'all')")
     pr.add_argument("--kind", default="server,client", help="Comma-separated: server,client,multiplayer(mp),bench(java),fuzz,all")
     pr.add_argument("--scenario", action="append", help="Scenario JSON/.json.txt path for client tests (repeatable)")

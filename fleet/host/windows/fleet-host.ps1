@@ -61,6 +61,7 @@ param(
   [switch]$NoAgent,
   [switch]$AcceptEula,
   [switch]$RegistryBuild,
+  [switch]$AllowInputWrite,
   [switch]$RegexLogs,
   [switch]$DryRun
 )
@@ -653,9 +654,15 @@ switch ($Command) {
       New-Item -ItemType Directory -Force -Path $outParent | Out-Null
 
       $logFile = Join-Path $tmpDir "compile.log"
+      if ($AllowInputWrite -and -not $RegistryBuild) {
+        throw "-AllowInputWrite requires -RegistryBuild"
+      }
       $argsList = @("fuse", $stagedSrc, "-o", $tmpOut, "--compile", "--mc", $McVersion, "--sdk", $MarrowSdk, "--db", $dbDir, "--release")
       if ($RegistryBuild) {
         $argsList += @("--no-export-content", "--sandbox", "--check-sides")
+        if ($AllowInputWrite) {
+          $argsList += "--allow-input-write"
+        }
       }
       $prevEap = $ErrorActionPreference
       $ErrorActionPreference = "Continue"
@@ -670,12 +677,13 @@ switch ($Command) {
       }
       $logText = if (Test-Path $logFile) { Get-Content -Raw $logFile } else { "" }
       $res = [ordered]@{
-        ok             = ($rc -eq 0 -and (Test-Path $OutClot))
-        exit_code      = $rc
-        out_clot       = $OutClot
-        registry_build = [bool]$RegistryBuild
-        clang          = $clang
-        log_tail       = ($logText -split "`n" | Select-Object -Last 30) -join "`n"
+        ok                = ($rc -eq 0 -and (Test-Path $OutClot))
+        exit_code         = $rc
+        out_clot          = $OutClot
+        registry_build    = [bool]$RegistryBuild
+        allow_input_write = [bool]$AllowInputWrite
+        clang             = $clang
+        log_tail          = ($logText -split "`n" | Select-Object -Last 30) -join "`n"
       }
       Write-Output ($res | ConvertTo-Json -Depth 3 -Compress)
       if (-not $res.ok) { exit 1 }

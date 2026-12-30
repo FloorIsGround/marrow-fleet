@@ -60,6 +60,7 @@ param(
   [string[]]$RestartForbidLogs = @(),
   [switch]$NoAgent,
   [switch]$AcceptEula,
+  [switch]$RegistryBuild,
   [switch]$RegexLogs,
   [switch]$DryRun
 )
@@ -153,27 +154,241 @@ function Get-FreeTcpPort {
   return $port
 }
 
-function Acquire-Slot([string]$Pool, [int]$MaxSlots, [int]$Timeout, [string]$Tag) {
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  while ($true) {
-    for ($i = 0; $i -lt $MaxSlots; $i++) {
-      $lockPath = Join-Path $FleetRoot "locks\$Pool-slot-$i.lock"
-      try {
-        $fs = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-        $fs.SetLength(0)
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes("$PID $([DateTime]::UtcNow.ToString('o')) $Tag`n")
-        $fs.Write($bytes, 0, $bytes.Length)
-        $fs.Flush()
-        [Console]::Error.WriteLine("[slot] acquired $Pool slot $i/$MaxSlots (waited $([int]$sw.Elapsed.TotalSeconds)s)")
-        return $fs
-      } catch {
-        # Slot currently held
+function Read-SharedText([string]$Path) {
+  $fs = $null
+  $sr = $null
+  try {
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8)
+    return $sr.ReadToEnd()
+  } catch {
+    return ""
+  } finally {
+    if ($sr) { $sr.Close() }
+    elseif ($fs) { $fs.Close() }
+  }
+}
+
+function Test-PidAlive([int]$ProcId) {
+  if ($ProcId -le 0) { return $false }
+  try {
+    $p = [System.Diagnostics.Process]::GetProcessById($ProcId)
+    return (-not $p.HasExited)
+  } catch {
+    return $false
+  }
+}
+
+function Read-SlotOwnerInfo([string]$LockPath) {
+  $ownerPath = "$LockPath.owner"
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {
+    if (Test-Path -LiteralPath $ownerPath) {
+      $text = (Read-SharedText $ownerPath).Trim()
+      if ($text) {
+        $tok = ($text -split '\s+', 2)[0]
+        $parsedPid = 0
+        if ((-not [int]::TryParse($tok, [ref]$parsedPid)) -or (Test-PidAlive $parsedPid)) {
+          return $text
+        }
       }
     }
-    if ($sw.Elapsed.TotalSeconds -ge $Timeout) {
-      throw "Timed out after $([int]$sw.Elapsed.TotalSeconds)s waiting for $Pool slot (max=$MaxSlots)"
+    if ($attempt -lt 4) { Start-Sleep -Milliseconds 20 }
+  }
+  if (Test-Path -LiteralPath $ownerPath) {
+    $text = (Read-SharedText $ownerPath).Trim()
+    if ($text) { return $text }
+  }
+  return "locked"
+}
+
+function Get-TicketSeq([string]$FileName) {
+  $head = ($FileName -split '-', 2)[0]
+  $seq = [int64]0
+  if ([int64]::TryParse($head, [ref]$seq)) { return $seq }
+  return [int64]0
+}
+
+function Acquire-Slot([string]$Pool, [int]$MaxSlots, [int]$Timeout, [string]$Tag) {
+  if ($MaxSlots -lt 1) { $MaxSlots = 1 }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $locksDir = Join-Path $FleetRoot "locks"
+  $queueDir = Join-Path $locksDir "queue\$Pool"
+  New-Item -ItemType Directory -Force -Path $queueDir | Out-Null
+
+  $qLockPath = Join-Path $locksDir "$Pool-queue.lock"
+  $qSeqPath  = Join-Path $locksDir "$Pool-queue.seq"
+  $safeTag = ($Tag -replace '[^A-Za-z0-9._-]+', '_').Trim('_')
+  if (-not $safeTag) { $safeTag = "unknown" }
+  if ($safeTag.Length -gt 80) { $safeTag = $safeTag.Substring(0, 80) }
+
+  # Mint a strictly monotonic sequence ticket and lock its .wait file (FileShare.Read)
+  # while holding the short-lived pool queue lock so there is zero unlocked window.
+  $mySeq = [int64]0
+  $ticketPath = ""
+  $ticketName = ""
+  $ticketFs = $null
+  $qLockFs = $null
+  while ($true) {
+    try {
+      $qLockFs = [System.IO.File]::Open($qLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+      break
+    } catch {
+      if ($sw.Elapsed.TotalSeconds -ge $Timeout) {
+        throw "Timed out after $([int]$sw.Elapsed.TotalSeconds)s waiting for $Pool queue coordinator lock"
+      }
+      Start-Sleep -Milliseconds 25
     }
-    Start-Sleep -Seconds 1
+  }
+  try {
+    $prev = [int64]0
+    if (Test-Path -LiteralPath $qSeqPath) {
+      $rawSeq = (Read-SharedText $qSeqPath).Trim()
+      $parsed = [int64]0
+      if ([int64]::TryParse($rawSeq, [ref]$parsed)) { $prev = $parsed }
+    }
+    $mySeq = $prev + 1
+    $seqTmp = "$qSeqPath.$PID.tmp"
+    Write-Utf8NoBom $seqTmp "$mySeq`n"
+    Move-Item -LiteralPath $seqTmp -Destination $qSeqPath -Force
+
+    $ticketName = ("{0:D20}-{1}-{2}.wait" -f $mySeq, $PID, $safeTag)
+    $ticketPath = Join-Path $queueDir $ticketName
+    $ticketFs = [System.IO.File]::Open($ticketPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+    $ticketMeta = ([ordered]@{
+      seq         = $mySeq
+      pid         = $PID
+      run_id      = $Tag
+      pool        = $Pool
+      max_slots   = $MaxSlots
+      enqueued_at = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+    } | ConvertTo-Json -Compress) + "`n"
+    $tBytes = [System.Text.Encoding]::UTF8.GetBytes($ticketMeta)
+    $ticketFs.Write($tBytes, 0, $tBytes.Length)
+    $ticketFs.Flush()
+  } catch {
+    if ($ticketFs) {
+      try { $ticketFs.Close() } catch {}
+      $ticketFs = $null
+    }
+    if ($ticketPath -and (Test-Path -LiteralPath $ticketPath)) {
+      Remove-Item -LiteralPath $ticketPath -Force -ErrorAction SilentlyContinue
+    }
+    throw
+  } finally {
+    if ($qLockFs) { $qLockFs.Close() }
+  }
+
+  $lastLogBucket = -1
+  try {
+    while ($true) {
+      $olderLive = New-Object System.Collections.Generic.List[int]
+      foreach ($wf in @(Get-ChildItem -LiteralPath $queueDir -Filter "*.wait" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($wf.Name -eq $ticketName) { continue }
+        $oseq = Get-TicketSeq $wf.Name
+        if ($oseq -le 0 -or $oseq -ge $mySeq) { continue }
+        $probeFs = $null
+        $alive = $false
+        try {
+          $probeFs = [System.IO.File]::Open($wf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch [System.IO.FileNotFoundException] {
+          continue
+        } catch {
+          $alive = $true
+        } finally {
+          if ($probeFs) { $probeFs.Close() }
+        }
+        if (-not $alive) {
+          # Dead/finished waiter (kernel released its handle): auto-prune stale ticket.
+          Remove-Item -LiteralPath $wf.FullName -Force -ErrorAction SilentlyContinue
+          continue
+        }
+        $omax = 999999
+        try {
+          $raw = (Read-SharedText $wf.FullName).Trim()
+          if ($raw) {
+            $obj = $raw | ConvertFrom-Json
+            if ($null -ne $obj.max_slots -and [int]$obj.max_slots -gt 0) {
+              $omax = [int]$obj.max_slots
+            }
+          }
+        } catch {}
+        [void]$olderLive.Add($omax)
+      }
+
+      for ($i = 0; $i -lt $MaxSlots; $i++) {
+        # Reserve slot $i for any older live waiter that can also use slot $i.
+        $blockedByOlder = $false
+        foreach ($omax in $olderLive) {
+          if ($omax -gt $i) { $blockedByOlder = $true; break }
+        }
+        if ($blockedByOlder) { continue }
+
+        $lockPath = Join-Path $locksDir "$Pool-slot-$i.lock"
+        try {
+          $fs = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+          $tsUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $ownerLine = "$PID $tsUtc $Tag`n"
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($ownerLine)
+          $fs.SetLength(0)
+          $fs.Write($bytes, 0, $bytes.Length)
+          $fs.Flush()
+
+          $ownerPath = "$lockPath.owner"
+          $tmpOwner = "$ownerPath.$PID.tmp"
+          Write-Utf8NoBom $tmpOwner $ownerLine
+          Move-Item -LiteralPath $tmpOwner -Destination $ownerPath -Force
+
+          # Release our queue ticket ONLY AFTER holding the slot lock and writing owner metadata.
+          if ($ticketFs) {
+            $ticketFs.Close()
+            $ticketFs = $null
+          }
+          if ($ticketPath) {
+            Remove-Item -LiteralPath $ticketPath -Force -ErrorAction SilentlyContinue
+            $ticketPath = ""
+          }
+
+          $waitedSec = [int]$sw.Elapsed.TotalSeconds
+          [Console]::Error.WriteLine("[slot] acquired $Pool slot $i/$MaxSlots (waited ${waitedSec}s, ticket=$mySeq)")
+          $handle = [PSCustomObject]@{
+            Stream    = $fs
+            LockPath  = $lockPath
+            OwnerPath = $ownerPath
+          }
+          $handle | Add-Member -MemberType ScriptMethod -Name Close -Value {
+            if ($this.OwnerPath) {
+              Remove-Item -LiteralPath $this.OwnerPath -Force -ErrorAction SilentlyContinue
+              $this.OwnerPath = ""
+            }
+            if ($this.Stream) {
+              $this.Stream.Close()
+              $this.Stream = $null
+            }
+          }
+          return $handle
+        } catch {
+          # Slot currently held
+        }
+      }
+
+      $waitedSec = [int]$sw.Elapsed.TotalSeconds
+      if ($sw.Elapsed.TotalSeconds -ge $Timeout) {
+        throw "Timed out after ${waitedSec}s waiting for $Pool slot (max=$MaxSlots, ticket=$mySeq, ahead=$($olderLive.Count))"
+      }
+      $bucket = [int][Math]::Floor($waitedSec / 10)
+      if ($bucket -gt $lastLogBucket) {
+        $lastLogBucket = $bucket
+        [Console]::Error.WriteLine("[slot] queued waiting for $Pool slot (max=$MaxSlots, waited=${waitedSec}s, ticket=$mySeq, ahead=$($olderLive.Count))...")
+      }
+      Start-Sleep -Milliseconds 100
+    }
+  } finally {
+    if ($ticketFs) {
+      try { $ticketFs.Close() } catch {}
+    }
+    if ($ticketPath -and (Test-Path -LiteralPath $ticketPath)) {
+      Remove-Item -LiteralPath $ticketPath -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 
@@ -341,12 +556,43 @@ switch ($Command) {
 
   "status" {
     $activeSlots = @()
-    foreach ($lf in @(Get-ChildItem (Join-Path $FleetRoot "locks\*-slot-*.lock") -ErrorAction SilentlyContinue)) {
+    foreach ($lf in @(Get-ChildItem (Join-Path $FleetRoot "locks\*-slot-*.lock") -ErrorAction SilentlyContinue | Sort-Object Name)) {
       try {
         $fs = [System.IO.File]::Open($lf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
         $fs.Close()
       } catch {
-        $activeSlots += @{ slot = $lf.BaseName; info = "locked" }
+        $activeSlots += @{ slot = $lf.BaseName; info = (Read-SlotOwnerInfo $lf.FullName) }
+      }
+    }
+    $queued = @()
+    $queueRoot = Join-Path $FleetRoot "locks\queue"
+    if (Test-Path -LiteralPath $queueRoot) {
+      foreach ($poolDir in @(Get-ChildItem -LiteralPath $queueRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($poolDir.Name.StartsWith(".")) { continue }
+        foreach ($wf in @(Get-ChildItem -LiteralPath $poolDir.FullName -Filter "*.wait" -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+          $live = $false
+          try {
+            $fs = [System.IO.File]::Open($wf.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $fs.Close()
+          } catch [System.IO.FileNotFoundException] {
+            continue
+          } catch {
+            $live = $true
+          }
+          if ($live) {
+            $entry = [ordered]@{ pool = $poolDir.Name; ticket = $wf.Name }
+            try {
+              $raw = (Read-SharedText $wf.FullName).Trim()
+              if ($raw) {
+                $parsed = $raw | ConvertFrom-Json
+                foreach ($prop in $parsed.PSObject.Properties) {
+                  $entry[$prop.Name] = $prop.Value
+                }
+              }
+            } catch {}
+            $queued += $entry
+          }
+        }
       }
     }
     function DirMb([string]$p) {
@@ -362,13 +608,14 @@ switch ($Command) {
       hostname     = $env:COMPUTERNAME
       fleet_root   = $FleetRoot
       active_slots = $activeSlots
+      queued       = $queued
       run_count    = $runCount
       runs_mb      = DirMb (Join-Path $FleetRoot "runs")
       cache_mb     = DirMb (Join-Path $FleetRoot "cache")
       mc_cache_mb  = DirMb (Join-Path $FleetRoot "mc-cache")
       disk_free_gb = if ($drive) { [Math]::Round($drive.Free / 1GB, 2) } else { 0 }
     }
-    Write-Output ($status | ConvertTo-Json -Depth 4 -Compress)
+    Write-Output ($status | ConvertTo-Json -Depth 5 -Compress)
     exit 0
   }
 
@@ -399,11 +646,17 @@ switch ($Command) {
       $env:MARROW_SDK = $MarrowSdk
 
       $dbDir = Join-Path $tmpDir "blood-db"
+      $stagedSrc = Join-Path $tmpDir "src"
+      Copy-Item -Recurse -Force -Path $SrcDir -Destination $stagedSrc
+      $tmpOut = Join-Path $tmpDir "out.clot"
       $outParent = Split-Path -Parent $OutClot
       New-Item -ItemType Directory -Force -Path $outParent | Out-Null
 
       $logFile = Join-Path $tmpDir "compile.log"
-      $argsList = @("fuse", $SrcDir, "-o", $OutClot, "--compile", "--mc", $McVersion, "--sdk", $MarrowSdk, "--db", $dbDir, "--release")
+      $argsList = @("fuse", $stagedSrc, "-o", $tmpOut, "--compile", "--mc", $McVersion, "--sdk", $MarrowSdk, "--db", $dbDir, "--release")
+      if ($RegistryBuild) {
+        $argsList += @("--no-export-content", "--sandbox", "--check-sides")
+      }
       $prevEap = $ErrorActionPreference
       $ErrorActionPreference = "Continue"
       try {
@@ -412,13 +665,17 @@ switch ($Command) {
       } finally {
         $ErrorActionPreference = $prevEap
       }
+      if ($rc -eq 0 -and (Test-Path $tmpOut)) {
+        Move-Item -Force -Path $tmpOut -Destination $OutClot
+      }
       $logText = if (Test-Path $logFile) { Get-Content -Raw $logFile } else { "" }
       $res = [ordered]@{
-        ok        = ($rc -eq 0 -and (Test-Path $OutClot))
-        exit_code = $rc
-        out_clot  = $OutClot
-        clang     = $clang
-        log_tail  = ($logText -split "`n" | Select-Object -Last 30) -join "`n"
+        ok             = ($rc -eq 0 -and (Test-Path $OutClot))
+        exit_code      = $rc
+        out_clot       = $OutClot
+        registry_build = [bool]$RegistryBuild
+        clang          = $clang
+        log_tail       = ($logText -split "`n" | Select-Object -Last 30) -join "`n"
       }
       Write-Output ($res | ConvertTo-Json -Depth 3 -Compress)
       if (-not $res.ok) { exit 1 }

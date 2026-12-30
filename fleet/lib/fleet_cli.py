@@ -744,13 +744,16 @@ def ensure_linux_clot(
     src_hash: str,
     target_cpu: str | None = None,
     runtime_id: str | None = None,
+    registry_build: bool = False,
 ) -> Path:
-    """Compile (or reuse cached) Linux x86_64 .clot on the local controller host, optionally targeting target_cpu and runtime_id."""
+    """Compile (or reuse cached) Linux x86_64 .clot on the local controller host, optionally targeting target_cpu, runtime_id, and registry_build."""
     local_host = cfg.controller_host
     cache_dir = Path(local_host.resolved_fleet_root) / "cache" / "clots"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     if mod_path.is_file() and mod_path.suffix == ".clot":
+        if registry_build:
+            raise ValueError(f"--registry-build requires an unpacked mod source directory, not a prebuilt .clot file: {mod_path}")
         digest = _sha256_file(mod_path)
         cached = cache_dir / f"{mod_path.stem}-{digest[:16]}.clot"
         if cached.is_file() and cached.stat().st_size > 0 and _sha256_file(cached) == digest:
@@ -763,12 +766,15 @@ def ensure_linux_clot(
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
         return cached
+    if registry_build and not mod_path.is_dir():
+        raise ValueError(f"--registry-build requires an unpacked mod source directory: {mod_path}")
 
     cpu_tag = target_cpu or "x86-64-v3"
     eff_rt = runtime_id or cfg.marrow_version
-    cached = cache_dir / f"{mod_path.name}-{src_hash}-{eff_rt}-linux-{cpu_tag}.clot"
+    mode_suffix = "-registry" if registry_build else ""
+    cached = cache_dir / f"{mod_path.name}-{src_hash}-{eff_rt}-linux-{cpu_tag}{mode_suffix}.clot"
     if cached.exists() and cached.stat().st_size > 0:
-        log(f"[build/linux-{cpu_tag}] cache hit: {cached.name}")
+        log(f"[build/linux-{cpu_tag}{mode_suffix}] cache hit: {cached.name}")
         return cached
 
     rt_dir = Path(local_host.runtime_dir_for(runtime_id))
@@ -827,12 +833,20 @@ def ensure_linux_clot(
             str(db_dir),
             "--release",
         ]
-        log(f"[build/linux-{cpu_tag}] compiling {mod_path.name} with marrow {eff_rt} + blood {cfg.blood_version}...")
+        if registry_build:
+            cmd += ["--no-export-content", "--sandbox", "--check-sides"]
+        log(f"[build/linux-{cpu_tag}{mode_suffix}] compiling {mod_path.name} with marrow {eff_rt} + blood {cfg.blood_version}...")
         proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
         if proc.returncode != 0 or not tmp_clot.exists():
-            raise RuntimeError(f"Linux ({cpu_tag}) marrow fuse --compile failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
-        shutil.copy2(tmp_clot, cached)
-        log(f"[build/linux-{cpu_tag}] built {cached.name} ({round(cached.stat().st_size / 1024, 1)} KiB)")
+            raise RuntimeError(f"Linux ({cpu_tag}{mode_suffix}) marrow fuse --compile failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
+        tmp_dst = cached.with_name(f".{cached.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            shutil.copy2(tmp_clot, tmp_dst)
+            os.replace(tmp_dst, cached)
+        finally:
+            if tmp_dst.exists():
+                tmp_dst.unlink(missing_ok=True)
+        log(f"[build/linux-{cpu_tag}{mode_suffix}] built {cached.name} ({round(cached.stat().st_size / 1024, 1)} KiB)")
         return cached
 
 
@@ -843,6 +857,7 @@ def ensure_host_clot(
     src_hash: str,
     linux_clot: Path | None,
     runtime_id: str | None = None,
+    registry_build: bool = False,
 ) -> str:
     """Return remote path to OS-native compiled .clot on host."""
     if not host.is_windows:
@@ -866,6 +881,8 @@ def ensure_host_clot(
     # Native Windows host
     eff_rt = runtime_id or cfg.marrow_version
     if mod_path.is_file() and mod_path.suffix == ".clot":
+        if registry_build:
+            raise ValueError(f"--registry-build requires an unpacked mod source directory, not a prebuilt .clot file: {mod_path}")
         digest = _sha256_file(mod_path)
         remote_name = f"{mod_path.stem}-{digest[:16]}.clot"
         remote_clot = f"{host.fleet_root}\\cache\\clots\\{remote_name}"
@@ -879,21 +896,27 @@ def ensure_host_clot(
             log(f"[{host.name}] pushing {remote_name}...")
             push_file(host, mod_path, remote_clot)
         return remote_clot
+    if registry_build and not mod_path.is_dir():
+        raise ValueError(f"--registry-build requires an unpacked mod source directory: {mod_path}")
 
-    remote_clot = f"{host.fleet_root}\\cache\\clots\\{mod_path.name}-{src_hash}-{eff_rt}-win.clot"
+    mode_suffix = "-registry" if registry_build else ""
+    remote_name = f"{mod_path.name}-{src_hash}-{eff_rt}-win{mode_suffix}.clot"
+    remote_clot = f"{host.fleet_root}\\cache\\clots\\{remote_name}"
     chk = run_windows_ps(host, f"if ((Test-Path '{remote_clot}') -and ((Get-Item '{remote_clot}').Length -gt 0)) {{ exit 0 }} else {{ exit 1 }}")
     if chk.ok():
-        log(f"[{host.name}] Windows .clot cache hit: {mod_path.name}-{src_hash}-{eff_rt}-win.clot")
+        log(f"[{host.name}] Windows .clot cache hit: {remote_name}")
         return remote_clot
 
     remote_src = f"{host.fleet_root}\\cache\\src\\{mod_path.name}-{src_hash}"
-    log(f"[{host.name}] syncing source & compiling Windows native .clot ({eff_rt})...")
+    log(f"[{host.name}] syncing source & compiling Windows native .clot ({eff_rt}{mode_suffix})...")
     push_dir_tar(host, mod_path, remote_src)
     rt_flag = f"-MarrowRuntimeDirOverride '{host.runtime_dir_for(runtime_id)}' " if runtime_id else ""
+    reg_flag = "-RegistryBuild " if registry_build else ""
     ps = (
         f"& '{host.fleet_root}\\bin\\fleet-host.ps1' compile "
         f"-FleetRoot '{host.fleet_root}' "
         f"{rt_flag}"
+        f"{reg_flag}"
         f"-SrcDir '{remote_src}' "
         f"-OutClot '{remote_clot}' "
         f"-McVersion '{cfg.mc_version}'"
@@ -1042,7 +1065,7 @@ def run_single_job(
     cfg: FleetConfig,
     job: FleetJob,
     batch_out_dir: Path,
-    clot_by_host: dict[tuple[str, str, str], str],
+    clot_by_host: dict[tuple[str, str, str, bool], str],
     scenario_by_host: dict[tuple[str, str], str],
     jar_by_host: dict[tuple[str, str], str],
     config_by_host: dict[tuple[str, str], str] | None = None,
@@ -1051,7 +1074,7 @@ def run_single_job(
     local_job_dir = batch_out_dir / host.name / job.job_id
     local_job_dir.mkdir(parents=True, exist_ok=True)
     eff_rt = job.marrow_runtime or cfg.marrow_version
-    remote_clot = clot_by_host.get((host.name, job.mod_source or "", eff_rt), "")
+    remote_clot = clot_by_host.get((host.name, job.mod_source or "", eff_rt, job.registry_build), "")
     remote_scenario = scenario_by_host.get((host.name, job.scenario or ""), "")
     remote_agent_jar = jar_by_host.get((host.name, job.agent_jar or ""), "")
     remote_bridge_jar = jar_by_host.get((host.name, job.bridge_jar or ""), "")
@@ -1092,7 +1115,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 cmd_parts.append("--no-client-clot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
                 if remote_client_clot:
                     cmd_parts += ["--client-clot", remote_client_clot]
             if remote_agent_jar:
@@ -1131,7 +1154,7 @@ def run_single_job(
                     if pmod == "none":
                         rph["clot"] = ""
                     elif pmod:
-                        rph["clot"] = clot_by_host[(host.name, pmod, eff_rt)]
+                        rph["clot"] = clot_by_host[(host.name, pmod, eff_rt, job.registry_build)]
                     if ph.get("prev_stop_mode"):
                         rph["prev_stop_mode"] = ph["prev_stop_mode"]
                     resolved_phases.append(rph)
@@ -1149,7 +1172,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 cmd_parts.append("--no-client-clot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
                 if remote_client_clot:
                     cmd_parts += ["--client-clot", remote_client_clot]
             if remote_agent_jar:
@@ -1183,7 +1206,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 cmd_parts.append("--no-client-clot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
                 if remote_client_clot:
                     cmd_parts += ["--client-clot", remote_client_clot]
             if remote_agent_jar:
@@ -1231,7 +1254,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 cmd_parts.append("--no-client-clot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
                 if remote_client_clot:
                     cmd_parts += ["--client-clot", remote_client_clot]
             if remote_agent_jar:
@@ -1289,7 +1312,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 ps_args.append("-NoClientClot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
                 if remote_client_clot:
                     ps_args.append(f"-ClientClot '{remote_client_clot}'")
             if remote_agent_jar:
@@ -1415,7 +1438,7 @@ def run_single_job(
                     if pmod == "none":
                         rph["clot"] = ""
                     elif pmod:
-                        rph["clot"] = clot_by_host[(host.name, pmod, eff_rt)]
+                        rph["clot"] = clot_by_host[(host.name, pmod, eff_rt, job.registry_build)]
                     if ph.get("prev_stop_mode"):
                         rph["prev_stop_mode"] = ph["prev_stop_mode"]
                     resolved_phases.append(rph)
@@ -1515,7 +1538,7 @@ def run_single_job(
             if job.client_mod_source == "none":
                 ps_args.append("-NoClientClot")
             elif job.client_mod_source:
-                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt), "")
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt, job.registry_build), "")
                 if remote_client_clot:
                     ps_args.append(f"-ClientClot '{remote_client_clot}'")
             if remote_agent_jar:
@@ -1603,70 +1626,79 @@ def prepare_artifacts_for_jobs(
     cfg: FleetConfig,
     jobs: list[FleetJob],
 ) -> tuple[
-    dict[tuple[str, str, str], str],
+    dict[tuple[str, str, str, bool], str],
     dict[tuple[str, str], str],
     dict[tuple[str, str], str],
     dict[tuple[str, str], str],
 ]:
-    """Build/cache .clot artifacts (keyed by runtime) and push scenarios, JARs, and mod configs once per unique (host, path)."""
-    clot_by_host: dict[tuple[str, str, str], str] = {}
+    """Build/cache .clot artifacts (keyed by runtime and build mode) and push scenarios, JARs, and mod configs once per unique (host, path)."""
+    clot_by_host: dict[tuple[str, str, str, bool], str] = {}
     scenario_by_host: dict[tuple[str, str], str] = {}
     jar_by_host: dict[tuple[str, str], str] = {}
     config_by_host: dict[tuple[str, str], str] = {}
 
-    unique_mod_rts_set: set[tuple[str, str]] = set()
+    unique_mod_rts_set: set[tuple[str, str, bool]] = set()
     for j in jobs:
         eff_rt = j.marrow_runtime or cfg.marrow_version
+        reg = bool(j.registry_build)
         if j.mod_source:
-            unique_mod_rts_set.add((j.mod_source, eff_rt))
+            unique_mod_rts_set.add((j.mod_source, eff_rt, reg))
         if j.client_mod_source and j.client_mod_source != "none":
-            unique_mod_rts_set.add((j.client_mod_source, eff_rt))
+            unique_mod_rts_set.add((j.client_mod_source, eff_rt, reg))
         for ph in j.restart_phases:
             pmod = ph.get("mod")
             if pmod and pmod != "none":
-                unique_mod_rts_set.add((pmod, eff_rt))
+                unique_mod_rts_set.add((pmod, eff_rt, reg))
     unique_mod_rts = sorted(unique_mod_rts_set)
-    linux_clots: dict[tuple[str, str, str | None], Path] = {}
+    linux_clots: dict[tuple[str, str, bool, str | None], Path] = {}
     mod_hashes: dict[tuple[str, str], str] = {}
 
-    linux_cpus_by_mod_rt: dict[tuple[str, str], set[str | None]] = {}
+    linux_cpus_by_mod_rt: dict[tuple[str, str, bool], set[str | None]] = {}
     for j in jobs:
         if not j.host.is_windows:
             eff_rt = j.marrow_runtime or cfg.marrow_version
+            reg = bool(j.registry_build)
             if j.mod_source:
-                linux_cpus_by_mod_rt.setdefault((j.mod_source, eff_rt), set()).add(j.host.blood_cpu)
+                linux_cpus_by_mod_rt.setdefault((j.mod_source, eff_rt, reg), set()).add(j.host.blood_cpu)
             if j.client_mod_source and j.client_mod_source != "none":
-                linux_cpus_by_mod_rt.setdefault((j.client_mod_source, eff_rt), set()).add(j.host.blood_cpu)
+                linux_cpus_by_mod_rt.setdefault((j.client_mod_source, eff_rt, reg), set()).add(j.host.blood_cpu)
             for ph in j.restart_phases:
                 pmod = ph.get("mod")
                 if pmod and pmod != "none":
-                    linux_cpus_by_mod_rt.setdefault((pmod, eff_rt), set()).add(j.host.blood_cpu)
+                    linux_cpus_by_mod_rt.setdefault((pmod, eff_rt, reg), set()).add(j.host.blood_cpu)
 
-    for mod_str, eff_rt in unique_mod_rts:
+    for mod_str, eff_rt, reg in unique_mod_rts:
         mp = Path(mod_str).resolve()
         if not mp.exists():
             raise FileNotFoundError(f"Mod path not found: {mp}")
-        sh = compute_source_hash(mp, eff_rt, cfg.blood_version)
-        mod_hashes[(mod_str, eff_rt)] = sh
+        if reg and (not mp.is_dir() or mp.suffix == ".clot"):
+            raise ValueError(f"--registry-build requires an unpacked mod source directory, not a prebuilt .clot file: {mp}")
+        if (mod_str, eff_rt) not in mod_hashes:
+            mod_hashes[(mod_str, eff_rt)] = compute_source_hash(mp, eff_rt, cfg.blood_version)
+        sh = mod_hashes[(mod_str, eff_rt)]
         rt_arg = None if eff_rt == cfg.marrow_version else eff_rt
-        for cpu in sorted(linux_cpus_by_mod_rt.get((mod_str, eff_rt), set()), key=lambda x: x or ""):
-            linux_clots[(mod_str, eff_rt, cpu)] = ensure_linux_clot(cfg, mp, sh, target_cpu=cpu, runtime_id=rt_arg)
+        for cpu in sorted(linux_cpus_by_mod_rt.get((mod_str, eff_rt, reg), set()), key=lambda x: x or ""):
+            linux_clots[(mod_str, eff_rt, reg, cpu)] = ensure_linux_clot(
+                cfg, mp, sh, target_cpu=cpu, runtime_id=rt_arg, registry_build=reg
+            )
 
     # Distribute clots, scenarios, and JARs in parallel per host
     hosts_map = {j.host.name: j.host for j in jobs}
-    host_mods: dict[str, set[tuple[str, str]]] = {h: set() for h in hosts_map}
+    host_mods: dict[str, set[tuple[str, str, bool]]] = {h: set() for h in hosts_map}
     host_scenarios: dict[str, set[str]] = {h: set() for h in hosts_map}
     host_jars: dict[str, set[str]] = {h: set() for h in hosts_map}
     host_configs: dict[str, set[str]] = {h: set() for h in hosts_map}
     for j in jobs:
+        eff_rt = j.marrow_runtime or cfg.marrow_version
+        reg = bool(j.registry_build)
         if j.mod_source:
-            host_mods[j.host.name].add((j.mod_source, j.marrow_runtime or cfg.marrow_version))
+            host_mods[j.host.name].add((j.mod_source, eff_rt, reg))
         if j.client_mod_source and j.client_mod_source != "none":
-            host_mods[j.host.name].add((j.client_mod_source, j.marrow_runtime or cfg.marrow_version))
+            host_mods[j.host.name].add((j.client_mod_source, eff_rt, reg))
         for ph in j.restart_phases:
             pmod = ph.get("mod")
             if pmod and pmod != "none":
-                host_mods[j.host.name].add((pmod, j.marrow_runtime or cfg.marrow_version))
+                host_mods[j.host.name].add((pmod, eff_rt, reg))
         if j.scenario:
             host_scenarios[j.host.name].add(j.scenario)
         for _cname, csc in j.mp_clients:
@@ -1687,7 +1719,7 @@ def prepare_artifacts_for_jobs(
 
     def sync_host(hname: str) -> None:
         host = hosts_map[hname]
-        for mod_str, eff_rt in sorted(host_mods[hname]):
+        for mod_str, eff_rt, reg in sorted(host_mods[hname]):
             mp = Path(mod_str).resolve()
             rt_arg = None if eff_rt == cfg.marrow_version else eff_rt
             remote_clot = ensure_host_clot(
@@ -1695,10 +1727,11 @@ def prepare_artifacts_for_jobs(
                 host,
                 mp,
                 mod_hashes[(mod_str, eff_rt)],
-                linux_clots.get((mod_str, eff_rt, host.blood_cpu)),
+                linux_clots.get((mod_str, eff_rt, reg, host.blood_cpu)),
                 runtime_id=rt_arg,
+                registry_build=reg,
             )
-            clot_by_host[(hname, mod_str, eff_rt)] = remote_clot
+            clot_by_host[(hname, mod_str, eff_rt, reg)] = remote_clot
         for sc_str in sorted(host_scenarios[hname]):
             sp = Path(sc_str).resolve()
             if not sp.exists():
@@ -2311,6 +2344,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                     kind="client",
                                     pool=pool,
                                     mod_source=mod_src,
+                                    registry_build=bool(args.registry_build),
                                     scenario=sc,
                                     render=eff_render,
                                     timeout_sec=args.timeout,
@@ -2346,6 +2380,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 kind="server",
                                 pool="cpu",
                                 mod_source=mod_src,
+                                registry_build=bool(args.registry_build),
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
                                 forbid_logs=args.forbid_log or [],
@@ -2384,6 +2419,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 kind="bench",
                                 pool="cpu",
                                 mod_source=mod_src,
+                                registry_build=bool(args.registry_build),
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
                                 forbid_logs=args.forbid_log or [],
@@ -2425,6 +2461,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 pool=pool,
                                 mod_source=mod_src,
                                 client_mod_source=client_mod_src,
+                                registry_build=bool(args.registry_build),
                                 render=eff_render,
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
@@ -2468,6 +2505,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 kind="fuzz",
                                 pool="cpu",
                                 mod_source=mod_src,
+                                registry_build=bool(args.registry_build),
                                 timeout_sec=args.timeout,
                                 fuzz_runs=args.fuzz_runs,
                                 fuzz_steps=args.fuzz_steps,
@@ -2566,6 +2604,7 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
             raise ValueError(f"matrix job '{entry.get('name') or i}': vanilla_server/use_agent=false in multiplayer mode cannot be combined with mod")
         render = entry.get("render", cfg.defaults.get("render", "auto"))
         instances = int(entry.get("instances", 1))
+        entry_registry_build = bool(entry.get("registry_build", data.get("registry_build", False)))
         name = entry.get("name") or f"job{i}-{kind}"
         for host in entry_hosts:
             eff_render = host.default_render if render == "auto" else render
@@ -2580,6 +2619,7 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         pool=eff_pool,
                         mod_source=mod_src,
                         client_mod_source=client_mod_src,
+                        registry_build=entry_registry_build,
                         scenario=scenario,
                         render=eff_render,
                         timeout_sec=int(entry.get("timeout_sec", cfg.defaults.get("timeout_sec", 180))),
@@ -2704,6 +2744,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("run", help="Run server, client/rendering, bench/java, and/or fuzz tests across hosts")
     pr.add_argument("--mod", action="append", help="Mod directory or prebuilt .clot (repeatable; omit for vanilla+Marrow)")
     pr.add_argument("--client-mod", default=None, help="Multiplayer mode: separate mod directory or prebuilt .clot for clients (or 'none' for vanilla clients; default inherits --mod)")
+    pr.add_argument("--registry-build", action="store_true", help="Compile source directories in strict registry mode (marrow fuse --compile --release --no-export-content --sandbox --check-sides) with a distinct cache key; rejects prebuilt .clot inputs")
     pr.add_argument("--hosts", default="all", help="Comma-separated host names from fleet.json (or 'all')")
     pr.add_argument("--kind", default="server,client", help="Comma-separated: server,client,multiplayer(mp),bench(java),fuzz,all")
     pr.add_argument("--scenario", action="append", help="Scenario JSON/.json.txt path for client tests (repeatable)")

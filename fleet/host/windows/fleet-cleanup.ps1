@@ -146,6 +146,14 @@ $anySlotActive = $false
 foreach ($lf in @(Get-ChildItem (Join-Path $FleetRoot "locks\*-slot-*.lock") -ErrorAction SilentlyContinue)) {
   if (Test-LockHeld $lf.FullName) { $anySlotActive = $true; break }
 }
+if (-not $anySlotActive) {
+  $queueRoot = Join-Path $FleetRoot "locks\queue"
+  if (Test-Path -LiteralPath $queueRoot) {
+    foreach ($wf in @(Get-ChildItem -LiteralPath $queueRoot -Recurse -File -Filter "*.wait" -ErrorAction SilentlyContinue)) {
+      if (Test-LockHeld $wf.FullName) { $anySlotActive = $true; break }
+    }
+  }
+}
 if ((-not $anySlotActive) -and $runtimesDir -and (Test-Path $runtimesDir)) {
   $customRts = New-Object System.Collections.ArrayList
   foreach ($e in @(Get-ChildItem -LiteralPath $runtimesDir -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc)) {

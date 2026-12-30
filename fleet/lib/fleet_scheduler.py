@@ -19,6 +19,7 @@ class FleetJob:
     pool: str  # "cpu" | "gpu"
     mod_source: str | None = None
     client_mod_source: str | None = None
+    registry_build: bool = False
     scenario: str | None = None
     render: str = "auto"
     timeout_sec: int = 180

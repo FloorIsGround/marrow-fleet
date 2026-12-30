@@ -23,6 +23,7 @@ class FleetJob:
     allow_input_write: bool = False
     client_allow_input_write: bool = False
     sound_test: bool = False
+    max_fps: int | None = None
     scenario: str | None = None
     render: str = "auto"
     timeout_sec: int = 180

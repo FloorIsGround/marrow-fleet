@@ -1237,6 +1237,8 @@ def run_single_job(
                 cmd_parts.append("--regex")
             if job.sound_test:
                 cmd_parts.append("--sound-test")
+            if job.max_fps is not None:
+                cmd_parts += ["--max-fps", str(job.max_fps)]
             if job.accept_eula:
                 cmd_parts.append("--accept-eula")
             for pat in job.expect_logs:
@@ -1321,6 +1323,8 @@ def run_single_job(
                 cmd_parts.append("--op-clients")
             if job.sound_test:
                 cmd_parts.append("--sound-test")
+            if job.max_fps is not None:
+                cmd_parts += ["--max-fps", str(job.max_fps)]
             if not job.use_agent:
                 cmd_parts.append("--vanilla-server")
             if job.accept_eula:
@@ -1384,6 +1388,8 @@ def run_single_job(
                 ps_args.append("-OpClients")
             if job.sound_test:
                 ps_args.append("-SoundTest")
+            if job.max_fps is not None:
+                ps_args.append(f"-MaxFps {job.max_fps}")
             if not job.use_agent:
                 ps_args.append("-VanillaServer")
             if job.regex_logs:
@@ -1524,6 +1530,8 @@ def run_single_job(
                 ps_args.append("-RegexLogs")
             if job.sound_test:
                 ps_args.append("-SoundTest")
+            if job.max_fps is not None:
+                ps_args.append(f"-MaxFps {job.max_fps}")
             if job.expect_logs:
                 arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.expect_logs)
                 ps_args.append(f"-ExpectLogs @({arr})")
@@ -1614,6 +1622,8 @@ def run_single_job(
                 ps_args.append("-OpClients")
             if job.sound_test:
                 ps_args.append("-SoundTest")
+            if job.max_fps is not None:
+                ps_args.append(f"-MaxFps {job.max_fps}")
             if not job.use_agent:
                 ps_args.append("-VanillaServer")
             if job.regex_logs:
@@ -2364,6 +2374,30 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_max_fps(raw: Any, context: str = "--max-fps") -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{context} must be an integer in 10..=260 or 'unlimited', got boolean {raw!r}")
+    if isinstance(raw, str):
+        s = raw.strip().lower()
+        if not s:
+            return None
+        if s == "unlimited":
+            return 260
+        try:
+            val = int(s)
+        except ValueError as exc:
+            raise ValueError(f"{context} must be an integer in 10..=260 or 'unlimited', got {raw!r}") from exc
+    elif isinstance(raw, int):
+        val = raw
+    else:
+        raise ValueError(f"{context} must be an integer in 10..=260 or 'unlimited', got {raw!r}")
+    if val < 10 or val > 260:
+        raise ValueError(f"{context} must be in 10..=260 (260 = unlimited), got {val}")
+    return val
+
+
 def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
     hosts = cfg.select_hosts(args.hosts)
     eula_ok = bool(cfg.accept_mojang_eula or getattr(args, "accept_mojang_eula", False))
@@ -2396,6 +2430,9 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
 
     if args.sound_test and not ({"client", "multiplayer"} & set(kinds)):
         raise ValueError("--sound-test requires --kind client or --kind multiplayer")
+    parsed_max_fps = _parse_max_fps(args.max_fps, "--max-fps")
+    if parsed_max_fps is not None and not ({"client", "multiplayer"} & set(kinds)):
+        raise ValueError("--max-fps requires --kind client or --kind multiplayer")
 
     scenarios = args.scenario or [_default_smoke_scenario()]
     mods: list[str | None] = args.mod if args.mod else [None]
@@ -2426,6 +2463,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                     registry_build=bool(args.registry_build),
                                     allow_input_write=bool(args.allow_input_write),
                                     sound_test=bool(args.sound_test),
+                                    max_fps=parsed_max_fps,
                                     scenario=sc,
                                     render=eff_render,
                                     timeout_sec=args.timeout,
@@ -2548,6 +2586,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 allow_input_write=bool(args.allow_input_write),
                                 client_allow_input_write=bool(args.client_allow_input_write),
                                 sound_test=bool(args.sound_test),
+                                max_fps=parsed_max_fps,
                                 render=eff_render,
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
@@ -2695,8 +2734,12 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
         entry_allow_input_write = bool(entry.get("allow_input_write", data.get("allow_input_write", False)))
         entry_client_allow_input_write = bool(entry.get("client_allow_input_write", data.get("client_allow_input_write", False)))
         entry_sound_test = bool(entry.get("sound_test", data.get("sound_test", False)))
+        raw_max_fps = entry.get("max_fps") if "max_fps" in entry else data.get("max_fps")
+        entry_max_fps = _parse_max_fps(raw_max_fps, f"matrix job '{entry.get('name') or i}' max_fps")
         if entry_sound_test and kind not in {"client", "multiplayer"}:
             raise ValueError(f"matrix job '{entry.get('name') or i}': sound_test is only supported for client and multiplayer jobs")
+        if entry_max_fps is not None and kind not in {"client", "multiplayer"}:
+            raise ValueError(f"matrix job '{entry.get('name') or i}': max_fps is only supported for client and multiplayer jobs")
         if entry_allow_input_write and not entry_registry_build:
             raise ValueError(f"matrix job '{entry.get('name') or i}': allow_input_write requires registry_build=true")
         if entry_client_allow_input_write:
@@ -2724,6 +2767,7 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         allow_input_write=entry_allow_input_write,
                         client_allow_input_write=entry_client_allow_input_write,
                         sound_test=entry_sound_test,
+                        max_fps=entry_max_fps,
                         scenario=scenario,
                         render=eff_render,
                         timeout_sec=int(entry.get("timeout_sec", cfg.defaults.get("timeout_sec", 180))),
@@ -2864,6 +2908,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--server-forbid-log", action="append", help="Multiplayer mode: log pattern forbidden specifically in dedicated server logs (repeatable)")
     pr.add_argument("--render", choices=["auto", "headless", "gpu", "software"], default="auto")
     pr.add_argument("--sound-test", action="store_true", help="Client/multiplayer mode: opt-in disposable sound test options (soundCategory_master=1.0, music/record=0.0, showSubtitles=true) using null audio (multiplayer) or ephemeral wave capture discarded on exit (client); default silent options unchanged")
+    pr.add_argument("--max-fps", default=None, help="Client/multiplayer mode: override Minecraft maxFps (integer 10..=260, or 'unlimited' for 260); overrides scenario options.maxFps when specified, otherwise inherits scenario/runtime default (multiplayer defaults to 45)")
     pr.add_argument("--instances", type=int, default=1, help="Instances per host/job (runs parallel or queued)")
     pr.add_argument("--rounds", type=int, default=1, help="Repeat job sequence N rounds per host (default: 1)")
     pr.add_argument("--interleave", choices=["abba", "abc"], default="abba", help="Multi-round ordering per host (default: abba)")

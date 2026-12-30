@@ -55,36 +55,33 @@ import zlib
 
 FORBIDDEN = ("TRAP_", "FATAL", "Minecraft Crash Report", "UnsatisfiedLinkError")
 IS_WINDOWS = os.name == "nt"
-OPTIONS = """pauseOnLostFocus:false
-enableVsync:false
-maxFps:45
-soundCategory_master:0.0
-soundCategory_music:0.0
-narrator:0
-skipMultiplayerWarning:true
-onboardAccessibility:false
-tutorialStep:none
-renderDistance:4
-guiScale:2
-fboEnable:true
-inactivityFpsLimit:"minimized"
-"""
-SOUND_TEST_OPTIONS = """pauseOnLostFocus:false
-enableVsync:false
-maxFps:45
-soundCategory_master:1.0
-soundCategory_music:0.0
-soundCategory_record:0.0
-showSubtitles:true
-narrator:0
-skipMultiplayerWarning:true
-onboardAccessibility:false
-tutorialStep:none
-renderDistance:4
-guiScale:2
-fboEnable:true
-inactivityFpsLimit:"minimized"
-"""
+DEFAULT_MAX_FPS = 45
+
+
+def render_options(max_fps: int, sound_test: bool) -> str:
+    audio = (
+        "soundCategory_master:1.0\n"
+        "soundCategory_music:0.0\n"
+        "soundCategory_record:0.0\n"
+        "showSubtitles:true\n"
+        if sound_test
+        else "soundCategory_master:0.0\n"
+        "soundCategory_music:0.0\n"
+    )
+    return (
+        "pauseOnLostFocus:false\n"
+        "enableVsync:false\n"
+        f"maxFps:{max_fps}\n"
+        f"{audio}"
+        "narrator:0\n"
+        "skipMultiplayerWarning:true\n"
+        "onboardAccessibility:false\n"
+        "tutorialStep:none\n"
+        "renderDistance:4\n"
+        "guiScale:2\n"
+        "fboEnable:true\n"
+        'inactivityFpsLimit:"minimized"\n'
+    )
 
 
 def arguments():
@@ -125,6 +122,7 @@ save-all flush and wait for "Saved the game" before reading (default false).
     parser.add_argument("--no-headless", action="store_true")
     parser.add_argument("--per-client-xvfb", action="store_true")
     parser.add_argument("--sound-test", action="store_true")
+    parser.add_argument("--max-fps", type=int, default=DEFAULT_MAX_FPS)
     parser.add_argument("--regex", action="store_true")
     parser.add_argument("--client", action="append", required=True, metavar="NAME=SCENARIO")
     for flag in ("server-cmd", "probe-jar", "jvm-arg", "mod-config", "expect-log", "forbid-log",
@@ -141,6 +139,8 @@ save-all flush and wait for "Saved the game" before reading (default false).
         args.clot = os.path.abspath(os.path.expanduser(args.clot))
     if args.client_clot:
         args.client_clot = os.path.abspath(os.path.expanduser(args.client_clot))
+    if args.max_fps < 10 or args.max_fps > 260:
+        parser.error(f"--max-fps must be in 10..=260, got {args.max_fps}")
     return args
 
 
@@ -464,6 +464,7 @@ class Session:
                            server_clot=self.server_clot, client_clot=self.client_clot,
                            server_vanilla=bool(args.vanilla_server),
                            sound_test=bool(args.sound_test),
+                           max_fps=args.max_fps,
                            server=self.status, clients={}, errors=self.errors, out_dir=str(args.out_dir))
 
     def abort(self):
@@ -846,7 +847,7 @@ class Client:
         self.root.mkdir(parents=True)
         self.out.mkdir(parents=True)
         self.prepared = True
-        (self.root / "options.txt").write_text(SOUND_TEST_OPTIONS if self.args.sound_test else OPTIONS)
+        (self.root / "options.txt").write_text(render_options(self.args.max_fps, self.args.sound_test))
         stage_configs(self.args.mod_config, self.root)
         extract_natives(self.session.jars, self.root / "natives")
 

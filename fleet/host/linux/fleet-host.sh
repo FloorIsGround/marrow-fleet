@@ -1473,6 +1473,7 @@ PY
         TIMEOUT_SEC="180"
         RENDER_MODE="auto"
         SOUND_TEST="0"
+        MAX_FPS=""
         REGEX_LOGS="0"
         OVERRIDE_AGENT_JAR=""
         OVERRIDE_BRIDGE_JAR=""
@@ -1499,6 +1500,7 @@ PY
                 --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
                 --render) RENDER_MODE="$2"; shift 2 ;;
                 --sound-test) SOUND_TEST="1"; shift ;;
+                --max-fps) MAX_FPS="$2"; shift 2 ;;
                 --jvm-arg) JVM_EXTRA+=("$2"); shift 2 ;;
                 --regex) REGEX_LOGS="1"; shift ;;
                 --accept-eula) ACCEPT_EULA="1"; shift ;;
@@ -1569,13 +1571,21 @@ PY
 
         EFF_SCENARIO="$SCENARIO"
         SOUND_WAV=""
-        if [[ "$SOUND_TEST" == "1" ]]; then
-            EFF_SCENARIO="$RUN_TMP/scenario-sound-test.json"
-            SOUND_WAV="$RUN_TMP/sound-test.wav"
-            python3 - "$SCENARIO" "$EFF_SCENARIO" <<'PY'
+        if [[ -n "$MAX_FPS" ]]; then
+            if ! [[ "$MAX_FPS" =~ ^[0-9]+$ ]] || (( MAX_FPS < 10 || MAX_FPS > 260 )); then
+                echo "invalid --max-fps: $MAX_FPS (expected integer 10..260)" >&2
+                exit 2
+            fi
+        fi
+        if [[ "$SOUND_TEST" == "1" || -n "$MAX_FPS" ]]; then
+            EFF_SCENARIO="$RUN_TMP/scenario-overlay.json"
+            [[ "$SOUND_TEST" == "1" ]] && SOUND_WAV="$RUN_TMP/sound-test.wav"
+            python3 - "$SCENARIO" "$EFF_SCENARIO" "$SOUND_TEST" "$MAX_FPS" <<'PY'
 import json, sys
 from pathlib import Path
 src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+sound_test = bool(int(sys.argv[3]))
+max_fps_raw = sys.argv[4]
 obj = json.loads(src.read_text(encoding="utf-8"))
 if not isinstance(obj, dict):
     raise ValueError("scenario JSON must be an object")
@@ -1584,10 +1594,13 @@ if opts is None:
     opts = {}
 elif not isinstance(opts, dict):
     raise ValueError("scenario 'options' must be an object")
-opts["soundCategory_master"] = 1.0
-opts["soundCategory_music"] = 0.0
-opts["soundCategory_record"] = 0.0
-opts["showSubtitles"] = True
+if sound_test:
+    opts["soundCategory_master"] = 1.0
+    opts["soundCategory_music"] = 0.0
+    opts["soundCategory_record"] = 0.0
+    opts["showSubtitles"] = True
+if max_fps_raw:
+    opts["maxFps"] = int(max_fps_raw)
 obj["options"] = opts
 dst.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
 PY
@@ -1659,7 +1672,7 @@ PY
             [[ -n "$FOUND_STDOUT" ]] && cp "$FOUND_STDOUT" "$OUT_DIR/stdout.log" || true
         fi
 
-        python3 - "$OUT_DIR" "$RUN_ID" "$DRV_RC" "$ELAPSED" "$RENDER_MODE" "$ICD" "$CLOT" "$REGEX_LOGS" "$SOUND_TEST" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" -- "${EXPECT_SHOTS[@]+"${EXPECT_SHOTS[@]}"}" <<'PY'
+        python3 - "$OUT_DIR" "$RUN_ID" "$DRV_RC" "$ELAPSED" "$RENDER_MODE" "$ICD" "$CLOT" "$REGEX_LOGS" "$SOUND_TEST" "$MAX_FPS" "$EFF_SCENARIO" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" -- "${EXPECT_SHOTS[@]+"${EXPECT_SHOTS[@]}"}" <<'PY'
 import json, os, re, sys
 from pathlib import Path
 
@@ -1672,7 +1685,18 @@ vk_icd = sys.argv[6]
 clot = sys.argv[7]
 regex_default = bool(int(sys.argv[8]))
 sound_test = bool(int(sys.argv[9]))
-rest = sys.argv[10:]
+max_fps_arg = sys.argv[10]
+eff_scenario_path = Path(sys.argv[11])
+effective_max_fps = int(max_fps_arg) if max_fps_arg else None
+if effective_max_fps is None:
+    try:
+        sc_obj = json.loads(eff_scenario_path.read_text(encoding="utf-8"))
+        sc_opts = sc_obj.get("options") if isinstance(sc_obj, dict) else None
+        if isinstance(sc_opts, dict) and isinstance(sc_opts.get("maxFps"), int) and not isinstance(sc_opts.get("maxFps"), bool):
+            effective_max_fps = sc_opts["maxFps"]
+    except Exception:
+        pass
+rest = sys.argv[12:]
 sep1 = rest.index("--")
 expect_logs = [x for x in rest[:sep1] if x]
 rest2 = rest[sep1 + 1:]
@@ -1739,6 +1763,7 @@ result = {
     "render_mode": render_mode,
     "vk_icd": vk_icd,
     "sound_test": sound_test,
+    "max_fps": effective_max_fps,
     "elapsed_sec": elapsed,
     "exit_code": drv_rc,
     "screenshots": shots,
@@ -2019,6 +2044,7 @@ PY
         OP_CLIENTS="0"
         VANILLA_SERVER="0"
         SOUND_TEST="0"
+        MAX_FPS=""
         ACCEPT_EULA="${MARROW_FLEET_ACCEPT_EULA:-0}"
         REGEX_LOGS="0"
         OVERRIDE_AGENT_JAR=""
@@ -2059,6 +2085,7 @@ PY
                 --op-clients) OP_CLIENTS="1"; shift ;;
                 --vanilla-server|--no-agent) VANILLA_SERVER="1"; shift ;;
                 --sound-test) SOUND_TEST="1"; shift ;;
+                --max-fps) MAX_FPS="$2"; shift 2 ;;
                 --accept-eula) ACCEPT_EULA="1"; shift ;;
                 --regex) REGEX_LOGS="1"; shift ;;
                 --client) MP_CLIENTS+=("$2"); shift 2 ;;
@@ -2124,6 +2151,7 @@ PY
         [[ "$OP_CLIENTS" == "1" ]] && MP_CMD+=(--op-clients)
         [[ "$VANILLA_SERVER" == "1" ]] && MP_CMD+=(--vanilla-server)
         [[ "$SOUND_TEST" == "1" ]] && MP_CMD+=(--sound-test)
+        [[ -n "$MAX_FPS" ]] && MP_CMD+=(--max-fps "$MAX_FPS")
         [[ "$ACCEPT_EULA" == "1" || "$ACCEPT_EULA" == "true" ]] && MP_CMD+=(--accept-eula)
         [[ "$REGEX_LOGS" == "1" ]] && MP_CMD+=(--regex)
         for mc in "${MP_CLIENTS[@]}"; do MP_CMD+=(--client "$mc"); done

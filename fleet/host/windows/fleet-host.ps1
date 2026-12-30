@@ -63,6 +63,7 @@ param(
   [switch]$RegistryBuild,
   [switch]$AllowInputWrite,
   [switch]$SoundTest,
+  [int]$MaxFps = 0,
   [switch]$RegexLogs,
   [switch]$DryRun
 )
@@ -1079,23 +1080,44 @@ motd=marrow-fleet $RunId
 
       $effScenario = $Scenario
       $soundWav = ""
-      if ($SoundTest) {
-        $effScenario = Join-Path $tmpDir "scenario-sound-test.json"
-        $soundWav = Join-Path $tmpDir "sound-test.wav"
+      $effectiveMaxFps = $null
+      if ($MaxFps -ne 0) {
+        if ($MaxFps -lt 10 -or $MaxFps -gt 260) {
+          throw "Invalid -MaxFps: $MaxFps (expected integer 10..260)"
+        }
+        $effectiveMaxFps = [int]$MaxFps
+      }
+      if ($SoundTest -or $MaxFps -gt 0) {
+        $effScenario = Join-Path $tmpDir "scenario-overlay.json"
+        if ($SoundTest) { $soundWav = Join-Path $tmpDir "sound-test.wav" }
         $scObj = Get-Content -Raw -LiteralPath $Scenario | ConvertFrom-Json
         if ($null -eq $scObj.PSObject.Properties["options"] -or $null -eq $scObj.options) {
           $optsObj = [PSCustomObject]@{}
           $scObj | Add-Member -MemberType NoteProperty -Name "options" -Value $optsObj -Force
         }
-        foreach ($kv in @(
-          @{ k = "soundCategory_master"; v = 1.0 },
-          @{ k = "soundCategory_music";  v = 0.0 },
-          @{ k = "soundCategory_record"; v = 0.0 },
-          @{ k = "showSubtitles";        v = $true }
-        )) {
-          $scObj.options | Add-Member -MemberType NoteProperty -Name $kv.k -Value $kv.v -Force
+        if ($SoundTest) {
+          foreach ($kv in @(
+            @{ k = "soundCategory_master"; v = 1.0 },
+            @{ k = "soundCategory_music";  v = 0.0 },
+            @{ k = "soundCategory_record"; v = 0.0 },
+            @{ k = "showSubtitles";        v = $true }
+          )) {
+            $scObj.options | Add-Member -MemberType NoteProperty -Name $kv.k -Value $kv.v -Force
+          }
+        }
+        if ($MaxFps -gt 0) {
+          $scObj.options | Add-Member -MemberType NoteProperty -Name "maxFps" -Value ([int]$MaxFps) -Force
+        } elseif ($null -ne $scObj.options.PSObject.Properties["maxFps"] -and $null -ne $scObj.options.maxFps) {
+          try { $effectiveMaxFps = [int]$scObj.options.maxFps } catch {}
         }
         Write-Utf8NoBom $effScenario ($scObj | ConvertTo-Json -Depth 20)
+      } else {
+        try {
+          $scProbe = Get-Content -Raw -LiteralPath $Scenario | ConvertFrom-Json
+          if ($null -ne $scProbe.PSObject.Properties["options"] -and $null -ne $scProbe.options -and $null -ne $scProbe.options.PSObject.Properties["maxFps"] -and $null -ne $scProbe.options.maxFps) {
+            $effectiveMaxFps = [int]$scProbe.options.maxFps
+          }
+        } catch {}
       }
 
       $argsList = @(
@@ -1198,6 +1220,7 @@ motd=marrow-fleet $RunId
         clot               = $Clot
         render_mode        = $RenderMode
         sound_test         = [bool]$SoundTest
+        max_fps            = $effectiveMaxFps
         elapsed_sec        = $elapsed
         exit_code          = $drvRc
         screenshots        = $shots
@@ -1452,6 +1475,7 @@ motd=marrow-fleet $RunId
       if ($LevelSeed) { $mpArgs += @("--level-seed", $LevelSeed) }
       if ($OpClients) { $mpArgs += "--op-clients" }
       if ($SoundTest) { $mpArgs += "--sound-test" }
+      if ($MaxFps -gt 0) { $mpArgs += @("--max-fps", "$MaxFps") }
       if ($RenderMode -eq "gpu") { $mpArgs += "--no-headless" }
       if ($RegexLogs) { $mpArgs += "--regex" }
       foreach ($mc in $MpClients) { if ($mc) { $mpArgs += @("--client", $mc) } }

@@ -112,10 +112,10 @@ See [`docs/multiplayer-testing.md`](docs/multiplayer-testing.md) for the full st
 |---|---|---|
 | `--kind server` (+ `--restart`, `--restart-mod`, per-stage logs) | Yes | Yes |
 | `--kind client` (`mc-driver` screenshots + contact sheets) | Yes (`headless`, `gpu` via `xvfb`/X11) | Yes (`headless`, native `gpu`) |
-| `--kind multiplayer` (`1..8` clients, barriers, NBT checks, `--client-mod`, `--vanilla-server`) | Yes | Not yet |
+| `--kind multiplayer` (`1..8` clients, barriers, NBT checks, `--client-mod`, `--vanilla-server`) | Yes | Yes (requires Python 3) |
 | `--kind bench` / `java` (`--agent-jar`, `--probe-jar`, `--no-agent`, ABBA `--rounds`) | Yes | Yes |
 | `--kind fuzz` | Yes | Yes |
-| `--mod-config` isolated per-job staging | Server, bench, client | Server, bench |
+| `--mod-config` isolated per-job staging | Server, bench, multiplayer, client | Server, bench, multiplayer |
 | `marrow-capture` 60 fps Vulkan frame tap (`capture/`) | Yes | Not yet |
 | Cross-process slot locking + atomic run directories + retention timers | Yes (`flock`, `systemd --user`) | Yes (`FileStream`, Scheduled Task) |
 

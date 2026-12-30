@@ -3,13 +3,23 @@
 # Uses OS-enforced exclusive FileStream locks for cross-process parallel + queued slot scheduling.
 param(
   [Parameter(Mandatory = $true, Position = 0)]
-  [ValidateSet("doctor", "status", "compile", "server", "client", "fuzz", "bench", "java", "prune")]
+  [ValidateSet("doctor", "status", "compile", "server", "client", "multiplayer", "fuzz", "bench", "java", "prune")]
   [string]$Command,
 
   [string]$FleetRoot = $(Join-Path $env:LOCALAPPDATA "marrow-fleet"),
   [string]$MarrowRuntimeDirOverride = "",
   [string]$RunId = "",
   [string]$Clot = "",
+  [string]$ClientClot = "",
+  [switch]$NoClientClot,
+  [switch]$VanillaServer,
+  [switch]$OpClients,
+  [string]$ClientXmx = "1536M",
+  [int]$MpWidth = 640,
+  [int]$MpHeight = 360,
+  [string[]]$MpClients = @(),
+  [string[]]$ServerExpectLogs = @(),
+  [string[]]$ServerForbidLogs = @(),
   [string]$AgentJar = "",
   [string]$BridgeJar = "",
   [string]$SrcDir = "",
@@ -92,6 +102,32 @@ function Claim-RunOutDir([string]$RunIdVal) {
   # Without -Force, directory creation fails atomically if another process creates $dir concurrently.
   New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
   return $dir
+}
+
+function Find-Python3 {
+  $candidates = @(
+    @{ Exe = "py"; Prefix = @("-3") },
+    @{ Exe = "python3"; Prefix = @() },
+    @{ Exe = "python"; Prefix = @() }
+  )
+  foreach ($cand in $candidates) {
+    $cmd = Get-Command $cand.Exe -ErrorAction SilentlyContinue
+    if (-not $cmd) { continue }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+      $verOut = & $cmd.Source @($cand.Prefix + @("-c", "import sys; print(sys.executable)")) 2>$null
+      if ($LASTEXITCODE -eq 0 -and $verOut) {
+        $resolved = ($verOut | Select-Object -Last 1).ToString().Trim()
+        if ($resolved -and (Test-Path -LiteralPath $resolved)) {
+          return $resolved
+        }
+      }
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+  }
+  throw "Python 3 executable not found on Windows host (checked py -3, python3, python)."
 }
 
 function Find-WindowsClang {
@@ -1059,6 +1095,81 @@ motd=marrow-fleet $RunId
       Write-Output ($result | ConvertTo-Json -Depth 4 -Compress)
       if (-not $result.ok) { exit 1 }
       exit 0
+    } finally {
+      if ($slotFs) { $slotFs.Close() }
+      $activeFs.Close()
+      Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
+      Trigger-Cleanup
+    }
+  }
+
+  "multiplayer" {
+    if (-not $AcceptEula -and ($env:MARROW_FLEET_ACCEPT_EULA -notin @("1", "true", "yes"))) {
+      throw "Mojang Minecraft EULA (https://aka.ms/MinecraftEULA) must be explicitly accepted (-AcceptEula or MARROW_FLEET_ACCEPT_EULA=1)."
+    }
+    if ($MpClients.Count -eq 0) { throw "multiplayer requires at least one -MpClients NAME=SCENARIO" }
+    $mpScript = Join-Path $FleetRoot "bin\fleet-mp.py"
+    if (-not (Test-Path -LiteralPath $mpScript)) { throw "Missing fleet-mp.py at $mpScript" }
+    $pyExe = Find-Python3
+    if (-not $RunId) { $RunId = "mp-" + ([DateTime]::UtcNow.ToString("yyyyMMddTHHmmssZ")) + "-$PID-" + (New-RunNonce) }
+    $outDir = Claim-RunOutDir $RunId
+    $activeFs = [System.IO.File]::Open((Join-Path $outDir ".active.lock"), [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    $slotFs = $null
+    $tmpDir = Join-Path $FleetRoot "tmp\$RunId"
+    try {
+      $slotFs = Acquire-Slot "gpu" $MaxGpuSlots $QueueTimeoutSec $RunId
+      $effAgent = if ($AgentJar) { $AgentJar } else { $MarrowAgentJar }
+      $effBridge = if ($BridgeJar) { $BridgeJar } else { $MarrowBridgeJar }
+      $mpArgs = @(
+        $mpScript,
+        "--run-id", $RunId,
+        "--out-dir", $outDir,
+        "--tmp-dir", $tmpDir,
+        "--prism-dir", $PrismDir,
+        "--server-jar", $ServerJar,
+        "--dll", $MarrowDll,
+        "--agent-jar", $effAgent,
+        "--bridge-jar", $effBridge,
+        "--java-bin", $JavaBin,
+        "--mc", $McVersion,
+        "--width", "$MpWidth",
+        "--height", "$MpHeight",
+        "--server-xmx", $ServerXmx,
+        "--client-xmx", $ClientXmx,
+        "--level-type", $LevelType,
+        "--timeout", "$TimeoutSec",
+        "--stop-timeout", "$StopTimeoutSec",
+        "--cmd-delay", "$CmdDelaySec",
+        "--post-cmd-wait", "$PostCmdWaitSec",
+        "--accept-eula"
+      )
+      if ($Clot) { $mpArgs += @("--clot", $Clot) }
+      if ($ClientClot) { $mpArgs += @("--client-clot", $ClientClot) }
+      if ($NoClientClot) { $mpArgs += "--no-client-clot" }
+      if ($VanillaServer -or $NoAgent) { $mpArgs += "--vanilla-server" }
+      if ($LevelSeed) { $mpArgs += @("--level-seed", $LevelSeed) }
+      if ($OpClients) { $mpArgs += "--op-clients" }
+      if ($RenderMode -eq "gpu") { $mpArgs += "--no-headless" }
+      if ($RegexLogs) { $mpArgs += "--regex" }
+      foreach ($mc in $MpClients) { if ($mc) { $mpArgs += @("--client", $mc) } }
+      foreach ($sc in $ServerCmds) { if ($sc) { $mpArgs += @("--server-cmd", $sc) } }
+      foreach ($pj in $ProbeJars) { if ($pj) { $mpArgs += @("--probe-jar", $pj) } }
+      foreach ($mcfg in $ModConfigs) { if ($mcfg) { $mpArgs += @("--mod-config", $mcfg) } }
+      foreach ($ja in $JvmArgs) { if ($ja) { $mpArgs += ("--jvm-arg=" + $ja) } }
+      foreach ($p in $ExpectLogs) { if ($p) { $mpArgs += @("--expect-log", $p) } }
+      foreach ($p in $ForbidLogs) { if ($p) { $mpArgs += @("--forbid-log", $p) } }
+      foreach ($p in $ServerExpectLogs) { if ($p) { $mpArgs += @("--server-expect-log", $p) } }
+      foreach ($p in $ServerForbidLogs) { if ($p) { $mpArgs += @("--server-forbid-log", $p) } }
+
+      $prevEap = $ErrorActionPreference
+      $ErrorActionPreference = "Continue"
+      try {
+        & $pyExe @mpArgs
+        $rc = $LASTEXITCODE
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+      exit $rc
     } finally {
       if ($slotFs) { $slotFs.Close() }
       $activeFs.Close()

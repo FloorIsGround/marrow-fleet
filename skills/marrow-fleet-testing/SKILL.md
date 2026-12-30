@@ -36,7 +36,7 @@ marrow-fleet status
 
 ## 3. Multi-Player Testing Patterns (`--kind multiplayer`)
 
-Use `--kind multiplayer` (Linux hosts) whenever a mod involves:
+Use `--kind multiplayer` (Linux & Windows hosts) whenever a mod involves:
 - Two real players viewing the same block/container/entity simultaneously,
 - Racing inventory/menu actions (`click_menu_slot` synchronized via `barrier`),
 - Disconnect + reconnect with the same player identity/UUID (`disconnect` -> `reconnect`),

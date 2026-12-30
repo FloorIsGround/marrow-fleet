@@ -1,6 +1,6 @@
 # Multi-Player Testing & Synchronized Screenshots
 
-`marrow-fleet --kind multiplayer` (alias `mp`, Linux hosts) boots **one disposable loopback Minecraft `26.4.1` dedicated server** (`127.0.0.1`, ephemeral TCP port) and connects **1 to 8 independently scripted real Minecraft clients** driven by Marrow's HTTP agent (`fleet/host/linux/fleet-mp.py`).
+`marrow-fleet --kind multiplayer` (alias `mp`, Linux & Windows hosts) boots **one disposable loopback Minecraft `26.4.1` dedicated server** (`127.0.0.1`, ephemeral TCP port) and connects **1 to 8 independently scripted real Minecraft clients** driven by Marrow's HTTP agent (`fleet/host/linux/fleet-mp.py`).
 
 Every client gets:
 - Its own offline identity (`username` + deterministic offline UUID),

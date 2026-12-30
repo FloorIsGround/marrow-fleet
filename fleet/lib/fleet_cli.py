@@ -128,6 +128,8 @@ def deploy_host_scripts(cfg: FleetConfig, host: HostConfig) -> None:
         root = host.fleet_root
         push_file(host, FLEET_DIR / "host/windows/fleet-host.ps1", f"{root}\\bin\\fleet-host.ps1")
         push_file(host, FLEET_DIR / "host/windows/fleet-cleanup.ps1", f"{root}\\bin\\fleet-cleanup.ps1")
+        if (FLEET_DIR / "host/linux/fleet-mp.py").is_file():
+            push_file(host, FLEET_DIR / "host/linux/fleet-mp.py", f"{root}\\bin\\fleet-mp.py")
 
         host_cfg = {
             "fleet_root": root,
@@ -1243,6 +1245,74 @@ def run_single_job(
                 cmd_parts += ["--server-expect-log", pat]
             for pat in job.server_forbid_logs:
                 cmd_parts += ["--server-forbid-log", pat]
+        elif job.kind == "multiplayer":
+            lt = job.level_type.replace("'", "''")
+            ps_args += [
+                f"-McVersion '{cfg.mc_version}'",
+                f"-RenderMode '{job.render}'",
+                f"-MpWidth {job.mp_width}",
+                f"-MpHeight {job.mp_height}",
+                f"-ServerXmx '{job.server_xmx}'",
+                f"-ClientXmx '{job.client_xmx}'",
+                f"-LevelType '{lt}'",
+                f"-TimeoutSec {job.timeout_sec}",
+                f"-StopTimeoutSec {job.stop_timeout_sec}",
+                f"-CmdDelaySec {job.cmd_delay_sec}",
+                f"-PostCmdWaitSec {job.post_cmd_wait_sec}",
+            ]
+            if job.level_seed is not None:
+                ls = str(job.level_seed).replace("'", "''")
+                ps_args.append(f"-LevelSeed '{ls}'")
+            if job.accept_eula:
+                ps_args.append("-AcceptEula")
+            if remote_clot:
+                ps_args.append(f"-Clot '{remote_clot}'")
+            if job.client_mod_source == "none":
+                ps_args.append("-NoClientClot")
+            elif job.client_mod_source:
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt), "")
+                if remote_client_clot:
+                    ps_args.append(f"-ClientClot '{remote_client_clot}'")
+            if remote_agent_jar:
+                ps_args.append(f"-AgentJar '{remote_agent_jar}'")
+            if remote_bridge_jar:
+                ps_args.append(f"-BridgeJar '{remote_bridge_jar}'")
+            if remote_probe_jars:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in remote_probe_jars)
+                ps_args.append(f"-ProbeJars @({arr})")
+            if remote_mod_configs:
+                arr = ",".join("'" + c.replace("'", "''") + "'" for c in remote_mod_configs)
+                ps_args.append(f"-ModConfigs @({arr})")
+            if eff_jvm_args:
+                arr = ",".join("'" + a.replace("'", "''") + "'" for a in eff_jvm_args)
+                ps_args.append(f"-JvmArgs @({arr})")
+            if job.op_clients:
+                ps_args.append("-OpClients")
+            if not job.use_agent:
+                ps_args.append("-VanillaServer")
+            if job.regex_logs:
+                ps_args.append("-RegexLogs")
+            if job.mp_clients:
+                arr = ",".join(
+                    "'" + f"{cname}={scenario_by_host[(host.name, csc)]}".replace("'", "''") + "'"
+                    for cname, csc in job.mp_clients
+                )
+                ps_args.append(f"-MpClients @({arr})")
+            if job.server_cmds:
+                arr = ",".join("'" + c.replace("'", "''") + "'" for c in job.server_cmds)
+                ps_args.append(f"-ServerCmds @({arr})")
+            if job.expect_logs:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.expect_logs)
+                ps_args.append(f"-ExpectLogs @({arr})")
+            if job.forbid_logs:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.forbid_logs)
+                ps_args.append(f"-ForbidLogs @({arr})")
+            if job.server_expect_logs:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.server_expect_logs)
+                ps_args.append(f"-ServerExpectLogs @({arr})")
+            if job.server_forbid_logs:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.server_forbid_logs)
+                ps_args.append(f"-ServerForbidLogs @({arr})")
         elif job.kind == "fuzz":
             cmd_parts += [
                 "--clot", remote_clot,
@@ -1262,22 +1332,6 @@ def run_single_job(
         except Exception as pull_err:
             log(f"[{host.name}/{job.job_id}] warning: pull artifacts failed: {pull_err}")
     else:
-        if job.kind == "multiplayer":
-            return JobOutcome(
-                job=job,
-                ok=False,
-                elapsed_sec=0.0,
-                queue_wait_sec=0.0,
-                result={
-                    "ok": False,
-                    "kind": "multiplayer",
-                    "host": host.name,
-                    "run_id": job.job_id,
-                    "errors": ["multiplayer mode is currently supported on Linux hosts only"],
-                },
-                local_out_dir=str(local_job_dir),
-                error="multiplayer mode is currently supported on Linux hosts only",
-            )
         root = host.fleet_root
         ps_args = [f"& '{root}\\bin\\fleet-host.ps1'", job.kind, f"-FleetRoot '{root}'", f"-RunId '{job.job_id}'"]
         if job.marrow_runtime:
@@ -1415,6 +1469,74 @@ def run_single_job(
             if job.forbid_logs:
                 arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.forbid_logs)
                 ps_args.append(f"-ForbidLogs @({arr})")
+        elif job.kind == "multiplayer":
+            lt = job.level_type.replace("'", "''")
+            ps_args += [
+                f"-McVersion '{cfg.mc_version}'",
+                f"-RenderMode '{job.render}'",
+                f"-MpWidth {job.mp_width}",
+                f"-MpHeight {job.mp_height}",
+                f"-ServerXmx '{job.server_xmx}'",
+                f"-ClientXmx '{job.client_xmx}'",
+                f"-LevelType '{lt}'",
+                f"-TimeoutSec {job.timeout_sec}",
+                f"-StopTimeoutSec {job.stop_timeout_sec}",
+                f"-CmdDelaySec {job.cmd_delay_sec}",
+                f"-PostCmdWaitSec {job.post_cmd_wait_sec}",
+            ]
+            if job.level_seed is not None:
+                ls = str(job.level_seed).replace("'", "''")
+                ps_args.append(f"-LevelSeed '{ls}'")
+            if job.accept_eula:
+                ps_args.append("-AcceptEula")
+            if remote_clot:
+                ps_args.append(f"-Clot '{remote_clot}'")
+            if job.client_mod_source == "none":
+                ps_args.append("-NoClientClot")
+            elif job.client_mod_source:
+                remote_client_clot = clot_by_host.get((host.name, job.client_mod_source, eff_rt), "")
+                if remote_client_clot:
+                    ps_args.append(f"-ClientClot '{remote_client_clot}'")
+            if remote_agent_jar:
+                ps_args.append(f"-AgentJar '{remote_agent_jar}'")
+            if remote_bridge_jar:
+                ps_args.append(f"-BridgeJar '{remote_bridge_jar}'")
+            if remote_probe_jars:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in remote_probe_jars)
+                ps_args.append(f"-ProbeJars @({arr})")
+            if remote_mod_configs:
+                arr = ",".join("'" + c.replace("'", "''") + "'" for c in remote_mod_configs)
+                ps_args.append(f"-ModConfigs @({arr})")
+            if eff_jvm_args:
+                arr = ",".join("'" + a.replace("'", "''") + "'" for a in eff_jvm_args)
+                ps_args.append(f"-JvmArgs @({arr})")
+            if job.op_clients:
+                ps_args.append("-OpClients")
+            if not job.use_agent:
+                ps_args.append("-VanillaServer")
+            if job.regex_logs:
+                ps_args.append("-RegexLogs")
+            if job.mp_clients:
+                arr = ",".join(
+                    "'" + f"{cname}={scenario_by_host[(host.name, csc)]}".replace("'", "''") + "'"
+                    for cname, csc in job.mp_clients
+                )
+                ps_args.append(f"-MpClients @({arr})")
+            if job.server_cmds:
+                arr = ",".join("'" + c.replace("'", "''") + "'" for c in job.server_cmds)
+                ps_args.append(f"-ServerCmds @({arr})")
+            if job.expect_logs:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.expect_logs)
+                ps_args.append(f"-ExpectLogs @({arr})")
+            if job.forbid_logs:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.forbid_logs)
+                ps_args.append(f"-ForbidLogs @({arr})")
+            if job.server_expect_logs:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.server_expect_logs)
+                ps_args.append(f"-ServerExpectLogs @({arr})")
+            if job.server_forbid_logs:
+                arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.server_forbid_logs)
+                ps_args.append(f"-ServerForbidLogs @({arr})")
         elif job.kind == "fuzz":
             ps_args += [
                 f"-Clot '{remote_clot}'",
@@ -1425,7 +1547,7 @@ def run_single_job(
             if job.seed:
                 ps_args.append(f"-Seed '{job.seed}'")
 
-        stage_mult = (1 + len(job.restart_phases)) if job.kind == "server" else 1
+        stage_mult = (1 + len(job.restart_phases)) if job.kind == "server" else (2 if job.kind == "multiplayer" else 1)
         outer_timeout = (job.timeout_sec + job.stop_timeout_sec) * stage_mult + int(cfg.defaults.get("queue_timeout_sec", 900)) + 60
         res = run_windows_ps(host, " ".join(ps_args), timeout=outer_timeout)
         remote_out = f"{root}\\runs\\{job.job_id}"

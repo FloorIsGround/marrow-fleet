@@ -51,6 +51,7 @@ import zlib
 
 
 FORBIDDEN = ("TRAP_", "FATAL", "Minecraft Crash Report", "UnsatisfiedLinkError")
+IS_WINDOWS = os.name == "nt"
 OPTIONS = """pauseOnLostFocus:false
 enableVsync:false
 maxFps:45
@@ -113,10 +114,12 @@ save-all flush and wait for "Saved the game" before reading (default false).
     args = parser.parse_args(["--jvm-arg=" + next(argv, "") if x == "--jvm-arg" else x for x in argv])
     for key in ("out_dir", "tmp_dir", "prism_dir", "server_jar", "dll", "agent_jar", "bridge_jar"):
         setattr(args, key, getattr(args, key).expanduser().absolute())
-    if "/" in args.java_bin:
+    if "/" in args.java_bin or "\\" in args.java_bin:
         args.java_bin = os.path.abspath(os.path.expanduser(args.java_bin))
     if args.clot:
         args.clot = os.path.abspath(os.path.expanduser(args.clot))
+    if args.client_clot:
+        args.client_clot = os.path.abspath(os.path.expanduser(args.client_clot))
     return args
 
 
@@ -277,9 +280,10 @@ def read_log(path, offset=0):
 
 
 def relative(name):
-    if not name or Path(name).is_absolute() or any(p in ("", ".", "..") for p in name.split("/")):
+    norm = name.replace("\\", "/")
+    if not norm or Path(norm).is_absolute() or any(p in ("", ".", "..") for p in norm.split("/")):
         raise ValueError(f"unsafe relative path: {name!r}")
-    return Path(name)
+    return Path(norm)
 
 
 def stage_configs(specs, root):
@@ -293,17 +297,21 @@ def stage_configs(specs, root):
         shutil.copyfile(src, target)
 
 
-def linux_library(lib):
+def platform_library(lib):
     rules = lib.get("rules", [])
     allowed = not rules
+    want_names = ("windows", "windows-x86_64") if IS_WINDOWS else ("linux", "linux-x86_64")
     for rule in rules:
         platform = rule.get("os", {})
-        if (platform.get("name", "linux") in ("linux", "linux-x86_64")
+        if (platform.get("name", want_names[0]) in want_names
                 and platform.get("arch", "x86_64") in ("x86_64", "amd64", "x64")
                 and not any(rule.get("features", {}).values())):
             allowed = rule.get("action") == "allow"
-    return allowed and not re.search(
-        r"windows|osx|macos|arm64|aarch_?64|riscv64|linux-arm|linux-x86(?!_64)", lib["name"], re.I)
+    if IS_WINDOWS:
+        bad = r"linux|osx|macos|arm64|aarch_?64|riscv64|windows-arm|windows-x86(?!_64)|natives-windows-x86(?!_64)"
+    else:
+        bad = r"windows|osx|macos|arm64|aarch_?64|riscv64|linux-arm|linux-x86(?!_64)"
+    return allowed and not re.search(bad, lib["name"], re.I)
 
 
 def prism_libraries(prism, mc):
@@ -321,20 +329,21 @@ def prism_libraries(prism, mc):
         if req["uid"] == "org.lwjgl3":
             version = req.get("suggests") or req["equals"]
             docs.append(json.loads((prism / f"meta/org.lwjgl3/{version}.json").read_bytes()))
-    jars = dict.fromkeys(jar(lib["name"]) for doc in docs for lib in doc["libraries"] if linux_library(lib))
+    jars = dict.fromkeys(jar(lib["name"]) for doc in docs for lib in doc["libraries"] if platform_library(lib))
     jars[jar(meta["mainJar"]["name"])] = None
     return meta["mainClass"], meta["assetIndex"]["id"], list(jars)
 
 
 def extract_natives(jars, target):
     target.mkdir()
+    os_tag, ext = ("windows", ".dll") if IS_WINDOWS else ("linux", ".so")
     for jar in jars:
-        if "native" not in jar.name or "linux" not in jar.name:
+        if "native" not in jar.name or os_tag not in jar.name:
             continue
         with zipfile.ZipFile(jar) as archive:
             for entry in archive.infolist():
                 path = PurePosixPath(entry.filename)
-                if (path.suffix != ".so" or path.is_absolute() or ".." in path.parts
+                if (path.suffix.lower() != ext or path.is_absolute() or ".." in path.parts
                         or "\\" in entry.filename or entry.is_dir()
                         or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG)):
                     continue
@@ -423,7 +432,8 @@ class Session:
         else:
             self.client_clot = self.server_clot
         self.status = dict(ready=False, ready_sec=None, exit_code=None)
-        self.result = dict(ok=False, kind="multiplayer", host=socket.gethostname(), os="linux",
+        self.result = dict(ok=False, kind="multiplayer", host=socket.gethostname(),
+                           os="windows" if IS_WINDOWS else "linux",
                            run_id=args.run_id, port=None, clot=self.server_clot,
                            server_clot=self.server_clot, client_clot=self.client_clot,
                            server_vanilla=bool(args.vanilla_server),
@@ -648,10 +658,15 @@ class Session:
                 except Exception as exc:
                     self.errors.append(f"server cleanup: {exc}")
                 if owned_tmp:
-                    try:
-                        shutil.rmtree(args.tmp_dir)
-                    except OSError as exc:
-                        self.errors.append(f"temp cleanup: {exc}")
+                    for attempt in range(5):
+                        try:
+                            shutil.rmtree(args.tmp_dir)
+                            break
+                        except OSError as exc:
+                            if IS_WINDOWS and attempt < 4:
+                                sleep(0.4)
+                                continue
+                            self.errors.append(f"temp cleanup: {exc}")
         for c in self.clients:
             self.errors.extend(f"{c.name}: {err}" for err in c.errors)
         self.result.update(ok=not self.errors, elapsed_sec=round(monotonic() - self.start, 3))
@@ -737,24 +752,33 @@ class Client:
         natives = root / "natives"
         client_headless = [] if args.no_headless else ["-Dmarrow.headless=true"]
         client_clot = [f"-Dmarrow.clot={s.client_clot}"] if s.client_clot else []
+        cp_str = os.pathsep.join(map(str, s.jars))
+        if IS_WINDOWS or len(cp_str) > 6000:
+            cp_file = root / "client-cp.argfile"
+            cp_escaped = cp_str.replace("\\", "\\\\").replace('"', '\\"')
+            cp_file.write_text(f'-cp "{cp_escaped}"\n', encoding="utf-8")
+            cp_args = [f"@{cp_file}"]
+        else:
+            cp_args = ["-cp", cp_str]
         cmd = [args.java_bin, "-Xms256M", "-Xmx" + args.client_xmx, "-Xss8m",
                f"-Djava.io.tmpdir={root}", f"-Djava.library.path={natives}",
                f"-Dorg.lwjgl.librarypath={natives}", f"-XX:ErrorFile={root}/hs_err_pid%p.log",
                f"-Dmarrow.gamedir={root}", "-Dmarrow.agent=true", "-Dmarrow.agent.port=0",
                *client_headless, *client_clot, *s.jvm,
-               "-cp", os.pathsep.join(map(str, s.jars)), s.main, "--username", self.name,
+               *cp_args, s.main, "--username", self.name,
                "--version", args.mc, "--gameDir", str(root), "--assetsDir", str(args.prism_dir / "assets"),
                "--assetIndex", s.asset_index, "--uuid", self.uuid, "--accessToken", "0",
                "--userType", "msa", "--versionType", "release", "--width", str(args.width),
                "--height", str(args.height), "--quickPlayMultiplayer", f"127.0.0.1:{s.port}"]
-        env = dict(os.environ, ALSOFT_DRIVERS="null", TMPDIR=str(root))
-        if args.no_headless:
-            if env.get("SDL_VIDEO_DRIVER") == "offscreen":
-                env.pop("SDL_VIDEO_DRIVER", None)
-        else:
-            env["SDL_VIDEO_DRIVER"] = "offscreen"
-        if args.vk_icd:
-            env.update(VK_ICD_FILENAMES=args.vk_icd, VK_DRIVER_FILES=args.vk_icd)
+        env = dict(os.environ, ALSOFT_DRIVERS="null", TMPDIR=str(root), TMP=str(root), TEMP=str(root))
+        if not IS_WINDOWS:
+            if args.no_headless:
+                if env.get("SDL_VIDEO_DRIVER") == "offscreen":
+                    env.pop("SDL_VIDEO_DRIVER", None)
+            else:
+                env["SDL_VIDEO_DRIVER"] = "offscreen"
+            if args.vk_icd:
+                env.update(VK_ICD_FILENAMES=args.vk_icd, VK_DRIVER_FILES=args.vk_icd)
         self.number = len(self.report["exit_codes"]) + 1
         self.console = self.out / f"console-session{self.number}.log"
         self.joined = False

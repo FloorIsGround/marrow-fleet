@@ -1231,6 +1231,8 @@ def run_single_job(
                 cmd_parts += ["--jvm-arg", ja]
             if job.regex_logs:
                 cmd_parts.append("--regex")
+            if job.sound_test:
+                cmd_parts.append("--sound-test")
             if job.accept_eula:
                 cmd_parts.append("--accept-eula")
             for pat in job.expect_logs:
@@ -1313,6 +1315,8 @@ def run_single_job(
                 cmd_parts += ["--jvm-arg", ja]
             if job.op_clients:
                 cmd_parts.append("--op-clients")
+            if job.sound_test:
+                cmd_parts.append("--sound-test")
             if not job.use_agent:
                 cmd_parts.append("--vanilla-server")
             if job.accept_eula:
@@ -1374,6 +1378,8 @@ def run_single_job(
                 ps_args.append(f"-JvmArgs @({arr})")
             if job.op_clients:
                 ps_args.append("-OpClients")
+            if job.sound_test:
+                ps_args.append("-SoundTest")
             if not job.use_agent:
                 ps_args.append("-VanillaServer")
             if job.regex_logs:
@@ -1512,6 +1518,8 @@ def run_single_job(
                 ps_args.append(f"-JvmArgs @({arr})")
             if job.regex_logs:
                 ps_args.append("-RegexLogs")
+            if job.sound_test:
+                ps_args.append("-SoundTest")
             if job.expect_logs:
                 arr = ",".join("'" + p.replace("'", "''") + "'" for p in job.expect_logs)
                 ps_args.append(f"-ExpectLogs @({arr})")
@@ -1600,6 +1608,8 @@ def run_single_job(
                 ps_args.append(f"-JvmArgs @({arr})")
             if job.op_clients:
                 ps_args.append("-OpClients")
+            if job.sound_test:
+                ps_args.append("-SoundTest")
             if not job.use_agent:
                 ps_args.append("-VanillaServer")
             if job.regex_logs:
@@ -2380,6 +2390,9 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                 "--client-allow-input-write requires --kind multiplayer with a separate --client-mod <source-dir>"
             )
 
+    if args.sound_test and not ({"client", "multiplayer"} & set(kinds)):
+        raise ValueError("--sound-test requires --kind client or --kind multiplayer")
+
     scenarios = args.scenario or [_default_smoke_scenario()]
     mods: list[str | None] = args.mod if args.mod else [None]
     parsed_mod_configs = [_parse_mod_config_spec(mc) for mc in (args.mod_config or [])]
@@ -2408,6 +2421,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                     mod_source=mod_src,
                                     registry_build=bool(args.registry_build),
                                     allow_input_write=bool(args.allow_input_write),
+                                    sound_test=bool(args.sound_test),
                                     scenario=sc,
                                     render=eff_render,
                                     timeout_sec=args.timeout,
@@ -2529,6 +2543,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 registry_build=bool(args.registry_build),
                                 allow_input_write=bool(args.allow_input_write),
                                 client_allow_input_write=bool(args.client_allow_input_write),
+                                sound_test=bool(args.sound_test),
                                 render=eff_render,
                                 timeout_sec=args.timeout,
                                 expect_logs=args.expect_log or [],
@@ -2675,6 +2690,9 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
         entry_registry_build = bool(entry.get("registry_build", data.get("registry_build", False)))
         entry_allow_input_write = bool(entry.get("allow_input_write", data.get("allow_input_write", False)))
         entry_client_allow_input_write = bool(entry.get("client_allow_input_write", data.get("client_allow_input_write", False)))
+        entry_sound_test = bool(entry.get("sound_test", data.get("sound_test", False)))
+        if entry_sound_test and kind not in {"client", "multiplayer"}:
+            raise ValueError(f"matrix job '{entry.get('name') or i}': sound_test is only supported for client and multiplayer jobs")
         if entry_allow_input_write and not entry_registry_build:
             raise ValueError(f"matrix job '{entry.get('name') or i}': allow_input_write requires registry_build=true")
         if entry_client_allow_input_write:
@@ -2701,6 +2719,7 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         registry_build=entry_registry_build,
                         allow_input_write=entry_allow_input_write,
                         client_allow_input_write=entry_client_allow_input_write,
+                        sound_test=entry_sound_test,
                         scenario=scenario,
                         render=eff_render,
                         timeout_sec=int(entry.get("timeout_sec", cfg.defaults.get("timeout_sec", 180))),
@@ -2840,6 +2859,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--server-expect-log", action="append", help="Multiplayer mode: log pattern required specifically in dedicated server logs (repeatable)")
     pr.add_argument("--server-forbid-log", action="append", help="Multiplayer mode: log pattern forbidden specifically in dedicated server logs (repeatable)")
     pr.add_argument("--render", choices=["auto", "headless", "gpu", "software"], default="auto")
+    pr.add_argument("--sound-test", action="store_true", help="Client/multiplayer mode: opt-in disposable sound test options (soundCategory_master=1.0, music/record=0.0, showSubtitles=true) using null audio (multiplayer) or ephemeral wave capture discarded on exit (client); default silent options unchanged")
     pr.add_argument("--instances", type=int, default=1, help="Instances per host/job (runs parallel or queued)")
     pr.add_argument("--rounds", type=int, default=1, help="Repeat job sequence N rounds per host (default: 1)")
     pr.add_argument("--interleave", choices=["abba", "abc"], default="abba", help="Multi-round ordering per host (default: abba)")

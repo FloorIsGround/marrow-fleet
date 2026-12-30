@@ -69,6 +69,22 @@ guiScale:2
 fboEnable:true
 inactivityFpsLimit:"minimized"
 """
+SOUND_TEST_OPTIONS = """pauseOnLostFocus:false
+enableVsync:false
+maxFps:45
+soundCategory_master:1.0
+soundCategory_music:0.0
+soundCategory_record:0.0
+showSubtitles:true
+narrator:0
+skipMultiplayerWarning:true
+onboardAccessibility:false
+tutorialStep:none
+renderDistance:4
+guiScale:2
+fboEnable:true
+inactivityFpsLimit:"minimized"
+"""
 
 
 def arguments():
@@ -108,6 +124,7 @@ save-all flush and wait for "Saved the game" before reading (default false).
     parser.add_argument("--accept-eula", action="store_true")
     parser.add_argument("--no-headless", action="store_true")
     parser.add_argument("--per-client-xvfb", action="store_true")
+    parser.add_argument("--sound-test", action="store_true")
     parser.add_argument("--regex", action="store_true")
     parser.add_argument("--client", action="append", required=True, metavar="NAME=SCENARIO")
     for flag in ("server-cmd", "probe-jar", "jvm-arg", "mod-config", "expect-log", "forbid-log",
@@ -446,6 +463,7 @@ class Session:
                            run_id=args.run_id, port=None, clot=self.server_clot,
                            server_clot=self.server_clot, client_clot=self.client_clot,
                            server_vanilla=bool(args.vanilla_server),
+                           sound_test=bool(args.sound_test),
                            server=self.status, clients={}, errors=self.errors, out_dir=str(args.out_dir))
 
     def abort(self):
@@ -828,7 +846,7 @@ class Client:
         self.root.mkdir(parents=True)
         self.out.mkdir(parents=True)
         self.prepared = True
-        (self.root / "options.txt").write_text(OPTIONS)
+        (self.root / "options.txt").write_text(SOUND_TEST_OPTIONS if self.args.sound_test else OPTIONS)
         stage_configs(self.args.mod_config, self.root)
         extract_natives(self.session.jars, self.root / "natives")
 

@@ -1469,6 +1469,7 @@ PY
         MC_VERSION="26.4.1"
         TIMEOUT_SEC="180"
         RENDER_MODE="auto"
+        SOUND_TEST="0"
         REGEX_LOGS="0"
         OVERRIDE_AGENT_JAR=""
         OVERRIDE_BRIDGE_JAR=""
@@ -1494,6 +1495,7 @@ PY
                 --mc) MC_VERSION="$2"; shift 2 ;;
                 --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
                 --render) RENDER_MODE="$2"; shift 2 ;;
+                --sound-test) SOUND_TEST="1"; shift ;;
                 --jvm-arg) JVM_EXTRA+=("$2"); shift 2 ;;
                 --regex) REGEX_LOGS="1"; shift ;;
                 --accept-eula) ACCEPT_EULA="1"; shift ;;
@@ -1562,6 +1564,32 @@ PY
 
         stage_host_jars "$OVERRIDE_AGENT_JAR" "$OVERRIDE_BRIDGE_JAR"
 
+        EFF_SCENARIO="$SCENARIO"
+        SOUND_WAV=""
+        if [[ "$SOUND_TEST" == "1" ]]; then
+            EFF_SCENARIO="$RUN_TMP/scenario-sound-test.json"
+            SOUND_WAV="$RUN_TMP/sound-test.wav"
+            python3 - "$SCENARIO" "$EFF_SCENARIO" <<'PY'
+import json, sys
+from pathlib import Path
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+obj = json.loads(src.read_text(encoding="utf-8"))
+if not isinstance(obj, dict):
+    raise ValueError("scenario JSON must be an object")
+opts = obj.get("options")
+if opts is None:
+    opts = {}
+elif not isinstance(opts, dict):
+    raise ValueError("scenario 'options' must be an object")
+opts["soundCategory_master"] = 1.0
+opts["soundCategory_music"] = 0.0
+opts["soundCategory_record"] = 0.0
+opts["showSubtitles"] = True
+obj["options"] = opts
+dst.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+PY
+        fi
+
         DRIVER=(
             "$MARROW_BIN" mc-driver
             --mc "$MC_VERSION"
@@ -1570,13 +1598,14 @@ PY
             --dll "$MARROW_DLL"
             --agent-jar "$EFF_AGENT_JAR"
             --agent-port "$AGENT_PORT"
-            --scenario "$SCENARIO"
+            --scenario "$EFF_SCENARIO"
             --out-dir "$OUT_DIR"
             --strict-logs
             --keep-gamedir
             --timeout-sec "$TIMEOUT_SEC"
         )
         [[ -n "$CLOT" ]] && DRIVER+=(--clot "$CLOT")
+        [[ -n "$SOUND_WAV" ]] && DRIVER+=(--audio-wav "$SOUND_WAV")
 
         USE_XVFB=0
         GPU_DISPLAY="${DISPLAY:-}"
@@ -1598,19 +1627,21 @@ PY
 
         START_TS="$(date +%s)"
         DRV_RC=0
+        ALSOFT_ENV=()
+        [[ "$SOUND_TEST" != "1" ]] && ALSOFT_ENV=(ALSOFT_DRIVERS=null)
         if [[ $USE_XVFB -eq 1 ]]; then
             run_isolated env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
-                ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
+                "${ALSOFT_ENV[@]}" ${ICD:+VK_DRIVER_FILES="$ICD"} \
                 xvfb-run -a -s "-screen 0 1280x720x24" \
                 "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
         elif [[ "$RENDER_MODE" == "gpu" ]]; then
             run_isolated env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
                 ${GPU_DISPLAY:+DISPLAY="$GPU_DISPLAY"} ${GPU_XAUTH:+XAUTHORITY="$GPU_XAUTH"} \
-                ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
+                "${ALSOFT_ENV[@]}" ${ICD:+VK_DRIVER_FILES="$ICD"} \
                 "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
         else
             run_isolated env TMPDIR="$RUN_TMP" TMP="$RUN_TMP" TEMP="$RUN_TMP" \
-                SDL_VIDEO_DRIVER=offscreen ALSOFT_DRIVERS=null ${ICD:+VK_DRIVER_FILES="$ICD"} \
+                SDL_VIDEO_DRIVER=offscreen "${ALSOFT_ENV[@]}" ${ICD:+VK_DRIVER_FILES="$ICD"} \
                 "${DRIVER[@]}" >"$OUT_DIR/driver.log" 2>&1 || DRV_RC=$?
         fi
         ELAPSED=$(( $(date +%s) - START_TS ))
@@ -1625,7 +1656,7 @@ PY
             [[ -n "$FOUND_STDOUT" ]] && cp "$FOUND_STDOUT" "$OUT_DIR/stdout.log" || true
         fi
 
-        python3 - "$OUT_DIR" "$RUN_ID" "$DRV_RC" "$ELAPSED" "$RENDER_MODE" "$ICD" "$CLOT" "$REGEX_LOGS" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" -- "${EXPECT_SHOTS[@]+"${EXPECT_SHOTS[@]}"}" <<'PY'
+        python3 - "$OUT_DIR" "$RUN_ID" "$DRV_RC" "$ELAPSED" "$RENDER_MODE" "$ICD" "$CLOT" "$REGEX_LOGS" "$SOUND_TEST" "${EXPECT_LOGS[@]+"${EXPECT_LOGS[@]}"}" -- "${FORBID_LOGS[@]+"${FORBID_LOGS[@]}"}" -- "${EXPECT_SHOTS[@]+"${EXPECT_SHOTS[@]}"}" <<'PY'
 import json, os, re, sys
 from pathlib import Path
 
@@ -1637,7 +1668,8 @@ render_mode = sys.argv[5]
 vk_icd = sys.argv[6]
 clot = sys.argv[7]
 regex_default = bool(int(sys.argv[8]))
-rest = sys.argv[9:]
+sound_test = bool(int(sys.argv[9]))
+rest = sys.argv[10:]
 sep1 = rest.index("--")
 expect_logs = [x for x in rest[:sep1] if x]
 rest2 = rest[sep1 + 1:]
@@ -1703,6 +1735,7 @@ result = {
     "clot": clot,
     "render_mode": render_mode,
     "vk_icd": vk_icd,
+    "sound_test": sound_test,
     "elapsed_sec": elapsed,
     "exit_code": drv_rc,
     "screenshots": shots,
@@ -1982,6 +2015,7 @@ PY
         POST_CMD_WAIT_SEC="1.0"
         OP_CLIENTS="0"
         VANILLA_SERVER="0"
+        SOUND_TEST="0"
         ACCEPT_EULA="${MARROW_FLEET_ACCEPT_EULA:-0}"
         REGEX_LOGS="0"
         OVERRIDE_AGENT_JAR=""
@@ -2021,6 +2055,7 @@ PY
                 --post-cmd-wait) POST_CMD_WAIT_SEC="$2"; shift 2 ;;
                 --op-clients) OP_CLIENTS="1"; shift ;;
                 --vanilla-server|--no-agent) VANILLA_SERVER="1"; shift ;;
+                --sound-test) SOUND_TEST="1"; shift ;;
                 --accept-eula) ACCEPT_EULA="1"; shift ;;
                 --regex) REGEX_LOGS="1"; shift ;;
                 --client) MP_CLIENTS+=("$2"); shift 2 ;;
@@ -2085,6 +2120,7 @@ PY
         [[ -n "$LEVEL_SEED" ]] && MP_CMD+=(--level-seed "$LEVEL_SEED")
         [[ "$OP_CLIENTS" == "1" ]] && MP_CMD+=(--op-clients)
         [[ "$VANILLA_SERVER" == "1" ]] && MP_CMD+=(--vanilla-server)
+        [[ "$SOUND_TEST" == "1" ]] && MP_CMD+=(--sound-test)
         [[ "$ACCEPT_EULA" == "1" || "$ACCEPT_EULA" == "true" ]] && MP_CMD+=(--accept-eula)
         [[ "$REGEX_LOGS" == "1" ]] && MP_CMD+=(--regex)
         for mc in "${MP_CLIENTS[@]}"; do MP_CMD+=(--client "$mc"); done

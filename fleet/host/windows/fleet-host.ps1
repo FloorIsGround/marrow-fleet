@@ -62,6 +62,7 @@ param(
   [switch]$AcceptEula,
   [switch]$RegistryBuild,
   [switch]$AllowInputWrite,
+  [switch]$SoundTest,
   [switch]$RegexLogs,
   [switch]$DryRun
 )
@@ -1076,6 +1077,27 @@ motd=marrow-fleet $RunId
       $jars = Resolve-HostJars $tmpDir $AgentJar $BridgeJar
       $effAgent = $jars.Agent
 
+      $effScenario = $Scenario
+      $soundWav = ""
+      if ($SoundTest) {
+        $effScenario = Join-Path $tmpDir "scenario-sound-test.json"
+        $soundWav = Join-Path $tmpDir "sound-test.wav"
+        $scObj = Get-Content -Raw -LiteralPath $Scenario | ConvertFrom-Json
+        if ($null -eq $scObj.PSObject.Properties["options"] -or $null -eq $scObj.options) {
+          $optsObj = [PSCustomObject]@{}
+          $scObj | Add-Member -MemberType NoteProperty -Name "options" -Value $optsObj -Force
+        }
+        foreach ($kv in @(
+          @{ k = "soundCategory_master"; v = 1.0 },
+          @{ k = "soundCategory_music";  v = 0.0 },
+          @{ k = "soundCategory_record"; v = 0.0 },
+          @{ k = "showSubtitles";        v = $true }
+        )) {
+          $scObj.options | Add-Member -MemberType NoteProperty -Name $kv.k -Value $kv.v -Force
+        }
+        Write-Utf8NoBom $effScenario ($scObj | ConvertTo-Json -Depth 20)
+      }
+
       $argsList = @(
         "mc-driver",
         "--mc", $McVersion,
@@ -1084,13 +1106,14 @@ motd=marrow-fleet $RunId
         "--dll", $MarrowDll,
         "--agent-jar", $effAgent,
         "--agent-port", "$agentPort",
-        "--scenario", $Scenario,
+        "--scenario", $effScenario,
         "--out-dir", $outDir,
         "--strict-logs",
         "--keep-gamedir",
         "--timeout-sec", "$TimeoutSec"
       )
       if ($Clot) { $argsList += @("--clot", $Clot) }
+      if ($soundWav) { $argsList += @("--audio-wav", $soundWav) }
       if ($RenderMode -eq "gpu") {
         $argsList += "--no-headless"
       } else {
@@ -1099,7 +1122,11 @@ motd=marrow-fleet $RunId
 
       $env:TMP = $tmpDir
       $env:TEMP = $tmpDir
-      $env:ALSOFT_DRIVERS = "null"
+      if (-not $SoundTest) {
+        $env:ALSOFT_DRIVERS = "null"
+      } else {
+        Remove-Item Env:ALSOFT_DRIVERS -ErrorAction SilentlyContinue
+      }
       $jdkOpts = @()
       foreach ($pj in $ProbeJars) {
         if ($pj) { $jdkOpts += ("-javaagent:" + $pj.Replace("{out_dir}", $outDir)) }
@@ -1170,6 +1197,7 @@ motd=marrow-fleet $RunId
         run_id             = $RunId
         clot               = $Clot
         render_mode        = $RenderMode
+        sound_test         = [bool]$SoundTest
         elapsed_sec        = $elapsed
         exit_code          = $drvRc
         screenshots        = $shots
@@ -1423,6 +1451,7 @@ motd=marrow-fleet $RunId
       if ($VanillaServer -or $NoAgent) { $mpArgs += "--vanilla-server" }
       if ($LevelSeed) { $mpArgs += @("--level-seed", $LevelSeed) }
       if ($OpClients) { $mpArgs += "--op-clients" }
+      if ($SoundTest) { $mpArgs += "--sound-test" }
       if ($RenderMode -eq "gpu") { $mpArgs += "--no-headless" }
       if ($RegexLogs) { $mpArgs += "--regex" }
       foreach ($mc in $MpClients) { if ($mc) { $mpArgs += @("--client", $mc) } }

@@ -22,6 +22,7 @@ class FleetJob:
     registry_build: bool = False
     allow_input_write: bool = False
     client_allow_input_write: bool = False
+    sound_test: bool = False
     scenario: str | None = None
     render: str = "auto"
     timeout_sec: int = 180

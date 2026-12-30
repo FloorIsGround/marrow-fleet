@@ -47,6 +47,11 @@ CMD="${1:-}"
 shift || true
 
 SLOT_FD=""
+SLOT_LOCK_FILE=""
+SLOT_OWNER_FILE=""
+QUEUE_TICKET_FD=""
+QUEUE_TICKET_FILE=""
+QUEUE_WAIT_OUT=""
 ACTIVE_LOCK_FD=""
 RUN_TMP=""
 ACTIVE_CHILD_PID=""
@@ -94,11 +99,29 @@ release_locks() {
     if [[ -n "$RUN_TMP" && -d "$RUN_TMP" ]]; then
         rm -rf "$RUN_TMP" || true
     fi
+    if [[ -n "$QUEUE_WAIT_OUT" ]]; then
+        rm -f "$QUEUE_WAIT_OUT" 2>/dev/null || true
+        QUEUE_WAIT_OUT=""
+    fi
+    if [[ -n "$QUEUE_TICKET_FILE" ]]; then
+        rm -f "$QUEUE_TICKET_FILE" 2>/dev/null || true
+        QUEUE_TICKET_FILE=""
+    fi
+    if [[ -n "$QUEUE_TICKET_FD" ]]; then
+        eval "exec ${QUEUE_TICKET_FD}>&-" 2>/dev/null || true
+        QUEUE_TICKET_FD=""
+    fi
     if [[ -n "$ACTIVE_LOCK_FD" ]]; then
         eval "exec ${ACTIVE_LOCK_FD}>&-" 2>/dev/null || true
         ACTIVE_LOCK_FD=""
     fi
     if [[ -n "$SLOT_FD" ]]; then
+        # Remove sidecar owner metadata while we still hold the exclusive slot flock.
+        if [[ -n "$SLOT_OWNER_FILE" ]]; then
+            rm -f "$SLOT_OWNER_FILE" 2>/dev/null || true
+            SLOT_OWNER_FILE=""
+        fi
+        SLOT_LOCK_FILE=""
         eval "exec ${SLOT_FD}>&-" 2>/dev/null || true
         SLOT_FD=""
     fi
@@ -263,12 +286,249 @@ sys.exit(rc)
 
 run_isolated() {
     local rc=0
-    python3 -c "$_ISOLATED_SUPERVISOR_PY" "$@" 8>&- 9>&- &
+    python3 -c "$_ISOLATED_SUPERVISOR_PY" "$@" 7>&- 8>&- 9>&- &
     ACTIVE_CHILD_PID=$!
     wait "$ACTIVE_CHILD_PID" || rc=$?
     ACTIVE_CHILD_PID=""
     return "$rc"
 }
+
+# Fair FIFO slot-queue & non-truncating owner-metadata helper.
+# Waiters hold an exclusive flock on FD 7 for their per-waiter ticket inode BEFORE
+# the ticket is atomically renamed into locks/queue/<pool>/, so any crash/SIGKILL
+# immediately releases the ticket flock and allows younger waiters to prune it.
+# Slot locks (FD 9) are NEVER opened with O_TRUNC before acquiring flock, and owner
+# metadata is written atomically via <lock>.owner rename plus in-place FD 9 update.
+_SLOT_QUEUE_PY='
+import ctypes, fcntl, json, os, re, signal, sys, time
+from pathlib import Path
+
+mode = sys.argv[1]
+
+
+def safe_name(s: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", s or "unknown").strip("_")
+    return (cleaned or "unknown")[:80]
+
+
+def parse_ticket_seq(p: Path) -> int:
+    head = p.name.split("-", 1)[0]
+    try:
+        return int(head)
+    except ValueError:
+        return 0
+
+
+def prune_stale_staging(staging_dir: Path, max_age_sec: float = 60.0) -> None:
+    now = time.time()
+    try:
+        entries = list(staging_dir.iterdir())
+    except OSError:
+        return
+    for ent in entries:
+        if not ent.is_file():
+            continue
+        try:
+            if (now - ent.stat().st_mtime) < max_age_sec:
+                continue
+            fd = os.open(str(ent), os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            try:
+                if os.fstat(fd).st_ino == os.stat(ent).st_ino:
+                    os.unlink(ent)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+
+
+if mode == "mint":
+    locks_dir = Path(sys.argv[2])
+    pool = sys.argv[3]
+    max_slots = max(1, int(sys.argv[4]))
+    pid = int(sys.argv[5])
+    run_id = sys.argv[6]
+    staging_file = Path(sys.argv[7])
+    queue_dir = locks_dir / "queue" / pool
+    staging_dir = locks_dir / "queue" / ".staging"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    qlock_path = locks_dir / f"{pool}-queue.lock"
+    qseq_path = locks_dir / f"{pool}-queue.seq"
+    qfd = os.open(str(qlock_path), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(qfd, fcntl.LOCK_EX)
+        prev = 0
+        if qseq_path.is_file():
+            try:
+                prev = int(qseq_path.read_text(encoding="ascii", errors="ignore").strip() or "0")
+            except ValueError:
+                prev = 0
+        seq = prev + 1
+        seq_tmp = locks_dir / f"{pool}-queue.seq.{pid}.tmp"
+        seq_tmp.write_text(f"{seq}\n", encoding="ascii")
+        os.replace(seq_tmp, qseq_path)
+
+        payload = json.dumps({
+            "seq": seq,
+            "pid": pid,
+            "run_id": run_id,
+            "pool": pool,
+            "max_slots": max_slots,
+            "enqueued_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }).encode("utf-8") + b"\n"
+
+        sfd = os.open(str(staging_file), os.O_RDWR)
+        try:
+            os.lseek(sfd, 0, os.SEEK_SET)
+            os.write(sfd, payload)
+            os.ftruncate(sfd, len(payload))
+        finally:
+            os.close(sfd)
+
+        ticket_path = queue_dir / f"{seq:020d}-{pid}-{safe_name(run_id)}.wait"
+        os.replace(staging_file, ticket_path)
+        prune_stale_staging(staging_dir)
+    finally:
+        fcntl.flock(qfd, fcntl.LOCK_UN)
+        os.close(qfd)
+
+    print(f"{seq}\t{ticket_path}")
+    sys.exit(0)
+
+elif mode == "wait":
+    locks_dir = Path(sys.argv[2])
+    pool = sys.argv[3]
+    max_slots = max(1, int(sys.argv[4]))
+    timeout_sec = float(sys.argv[5])
+    start_ts = float(sys.argv[6])
+    my_seq = int(sys.argv[7])
+    my_ticket = Path(sys.argv[8])
+    queue_dir = locks_dir / "queue" / pool
+
+    initial_ppid = os.getppid()
+    try:
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM, 0, 0, 0)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+    elapsed_already = max(0.0, time.time() - start_ts)
+    deadline = time.monotonic() + max(0.0, timeout_sec - elapsed_already)
+    last_log_bucket = -1
+
+    def check_older_waiter(wf: Path):
+        try:
+            fd = os.open(str(wf), os.O_RDWR)
+        except OSError:
+            return (False, 0)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                omax = 999999
+                try:
+                    raw = wf.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw:
+                        obj = json.loads(raw)
+                        if isinstance(obj, dict) and isinstance(obj.get("max_slots"), int) and obj["max_slots"] > 0:
+                            omax = obj["max_slots"]
+                except Exception:
+                    pass
+                return (True, omax)
+            # Lock succeeded -> dead/finished waiter; unlink safely if same inode.
+            try:
+                if os.fstat(fd).st_ino == os.stat(wf).st_ino:
+                    os.unlink(wf)
+            except OSError:
+                pass
+            return (False, 0)
+        finally:
+            os.close(fd)
+
+    def is_slot_free(lock_path: Path) -> bool:
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return True
+            except BlockingIOError:
+                return False
+        finally:
+            os.close(fd)
+
+    while True:
+        if os.getppid() != initial_ppid:
+            sys.exit(143)
+
+        older_live = []
+        try:
+            wait_files = sorted(queue_dir.glob("*.wait"))
+        except OSError:
+            wait_files = []
+
+        for wf in wait_files:
+            if wf.name == my_ticket.name:
+                continue
+            oseq = parse_ticket_seq(wf)
+            if oseq <= 0 or oseq >= my_seq:
+                continue
+            alive, omax = check_older_waiter(wf)
+            if alive:
+                older_live.append(omax)
+
+        for slot_idx in range(max_slots):
+            # Reserve slot_idx for any older live waiter that can also use slot_idx.
+            if any(omax > slot_idx for omax in older_live):
+                continue
+            if is_slot_free(locks_dir / f"{pool}-slot-{slot_idx}.lock"):
+                waited = int(max(0.0, time.time() - start_ts))
+                print(f"{slot_idx}\t{waited}")
+                sys.exit(0)
+
+        waited = int(max(0.0, time.time() - start_ts))
+        if time.monotonic() >= deadline:
+            print(f"[slot] timed out after {waited}s waiting for {pool} slot (max={max_slots}, ticket={my_seq}, ahead={len(older_live)})", file=sys.stderr)
+            sys.exit(124)
+
+        bucket = waited // 10
+        if bucket > last_log_bucket:
+            last_log_bucket = bucket
+            print(f"[slot] queued waiting for {pool} slot (max={max_slots}, waited={waited}s, ticket={my_seq}, ahead={len(older_live)})...", file=sys.stderr, flush=True)
+
+        time.sleep(0.1)
+
+elif mode == "write-owner":
+    lock_file = Path(sys.argv[2])
+    owner_file = Path(sys.argv[3])
+    pid = sys.argv[4]
+    run_id = sys.argv[5]
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    payload = f"{pid} {ts} {run_id}\n".encode("utf-8")
+
+    # 1. Atomically replace sidecar .owner metadata so readers never observe truncation or torn writes.
+    tmp = Path(f"{owner_file}.{pid}.tmp")
+    tmp.write_bytes(payload)
+    os.replace(tmp, owner_file)
+
+    # 2. Update the already-locked .lock file via inherited FD 9 (write before ftruncate so never 0-byte).
+    os.lseek(9, 0, os.SEEK_SET)
+    os.write(9, payload)
+    os.ftruncate(9, len(payload))
+    sys.exit(0)
+else:
+    sys.exit(2)
+'
 
 acquire_slot() {
     local pool="$1"
@@ -276,32 +536,75 @@ acquire_slot() {
     local timeout_sec="$3"
     local start_ts
     start_ts="$(date +%s)"
-    local waited=0
+
+    local queue_dir="$FLEET_ROOT/locks/queue/${pool}"
+    local staging_dir="$FLEET_ROOT/locks/queue/.staging"
+    mkdir -p "$queue_dir" "$staging_dir"
+
+    # Acquire exclusive flock on FD 7 for our ticket inode BEFORE moving it into the queue dir.
+    local staging_file="$staging_dir/${pool}-$$-$(gen_run_nonce).wait"
+    exec 7<>"$staging_file"
+    flock -x 7
+    QUEUE_TICKET_FD=7
+    QUEUE_TICKET_FILE="$staging_file"
+
+    local minted=""
+    minted="$(python3 -c "$_SLOT_QUEUE_PY" mint "$FLEET_ROOT/locks" "$pool" "$max_slots" "$$" "${RUN_ID:-unknown}" "$staging_file" 7>&- 8>&- 9>&-)"
+    local my_seq="${minted%%$'\t'*}"
+    local ticket_path="${minted#*$'\t'}"
+    if [[ -z "$my_seq" || -z "$ticket_path" || "$ticket_path" == "$minted" ]]; then
+        echo "[slot] failed to enqueue ticket for ${pool}" >&2
+        return 1
+    fi
+    QUEUE_TICKET_FILE="$ticket_path"
+
+    local wait_out="$staging_dir/wait-$$-$(gen_run_nonce).out"
+    QUEUE_WAIT_OUT="$wait_out"
 
     while true; do
-        local i
-        for ((i = 0; i < max_slots; i++)); do
-            local lock_file="$FLEET_ROOT/locks/${pool}-slot-${i}.lock"
-            exec 9>"$lock_file"
-            if flock -n 9; then
-                SLOT_FD=9
-                printf '%s %s %s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${RUN_ID:-unknown}" >&9
-                echo "[slot] acquired ${pool} slot ${i}/${max_slots} (waited ${waited}s)" >&2
-                return 0
-            fi
-            exec 9>&-
-        done
-        local now_ts
-        now_ts="$(date +%s)"
-        waited=$((now_ts - start_ts))
-        if (( waited >= timeout_sec )); then
-            echo "[slot] timed out after ${waited}s waiting for ${pool} slot (max=${max_slots})" >&2
+        : > "$wait_out"
+        local wrc=0
+        python3 -c "$_SLOT_QUEUE_PY" wait "$FLEET_ROOT/locks" "$pool" "$max_slots" "$timeout_sec" "$start_ts" "$my_seq" "$QUEUE_TICKET_FILE" 7>&- 8>&- 9>&- >"$wait_out" &
+        ACTIVE_CHILD_PID=$!
+        wait "$ACTIVE_CHILD_PID" || wrc=$?
+        ACTIVE_CHILD_PID=""
+
+        if (( wrc != 0 )); then
+            rm -f "$wait_out" 2>/dev/null || true
+            QUEUE_WAIT_OUT=""
+            rm -f "$QUEUE_TICKET_FILE" 2>/dev/null || true
+            QUEUE_TICKET_FILE=""
+            exec 7>&-
+            QUEUE_TICKET_FD=""
             return 1
         fi
-        if (( waited == 0 || waited % 10 == 0 )); then
-            echo "[slot] queued waiting for ${pool} slot (max=${max_slots}, waited=${waited}s)..." >&2
+
+        local line=""
+        IFS= read -r line < "$wait_out" || true
+        local slot_idx="${line%%$'\t'*}"
+        local waited="${line#*$'\t'}"
+        [[ -n "$slot_idx" ]] || continue
+
+        local lock_file="$FLEET_ROOT/locks/${pool}-slot-${slot_idx}.lock"
+        # Open WITHOUT O_TRUNC so unsuccessful contenders never erase the active holder's metadata.
+        exec 9<>"$lock_file"
+        if flock -n 9; then
+            SLOT_FD=9
+            SLOT_LOCK_FILE="$lock_file"
+            SLOT_OWNER_FILE="${lock_file}.owner"
+            python3 -c "$_SLOT_QUEUE_PY" write-owner "$lock_file" "$SLOT_OWNER_FILE" "$$" "${RUN_ID:-unknown}" 7>&- 8>&-
+            # Release our queue ticket ONLY AFTER holding the slot lock and recording owner metadata.
+            rm -f "$wait_out" 2>/dev/null || true
+            QUEUE_WAIT_OUT=""
+            rm -f "$QUEUE_TICKET_FILE" 2>/dev/null || true
+            QUEUE_TICKET_FILE=""
+            exec 7>&-
+            QUEUE_TICKET_FD=""
+            echo "[slot] acquired ${pool} slot ${slot_idx}/${max_slots} (waited ${waited}s, ticket=${my_seq})" >&2
+            return 0
         fi
-        sleep 1
+        exec 9>&-
+        # Rare race with a non-queued caller: keep our head-of-line ticket on FD 7 and re-wait.
     done
 }
 
@@ -554,12 +857,43 @@ PY
 
     status)
         python3 - "$FLEET_ROOT" <<'PY'
-import fcntl, json, os, shutil, sys
+import fcntl, json, os, shutil, sys, time
 from pathlib import Path
 
 root = Path(sys.argv[1])
 locks_dir = root / "locks"
+
+
+def read_slot_info(lf: Path) -> str:
+    owner_f = Path(f"{lf}.owner")
+    # Prefer atomically-replaced sidecar .owner metadata; fall back to .lock for legacy holders.
+    # Retry briefly only if metadata is momentarily empty or carries a dead PID from a prior SIGKILL.
+    for attempt in range(5):
+        for cand in (owner_f, lf):
+            if not cand.is_file():
+                continue
+            try:
+                text = cand.read_text(errors="replace").strip()
+            except OSError:
+                text = ""
+            if text:
+                tok = text.split(None, 1)[0]
+                if not tok.isdigit() or Path(f"/proc/{tok}").exists():
+                    return text
+        if attempt < 4:
+            time.sleep(0.02)
+    for cand in (owner_f, lf):
+        try:
+            text = cand.read_text(errors="replace").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    return ""
+
+
 active_slots = []
+queued = []
 if locks_dir.is_dir():
     for lf in sorted(locks_dir.glob("*-slot-*.lock")):
         try:
@@ -568,11 +902,35 @@ if locks_dir.is_dir():
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except BlockingIOError:
-                active_slots.append({"slot": lf.stem, "info": lf.read_text(errors="replace").strip()})
+                active_slots.append({"slot": lf.stem, "info": read_slot_info(lf)})
             finally:
                 os.close(fd)
         except OSError:
             pass
+
+    queue_root = locks_dir / "queue"
+    if queue_root.is_dir():
+        for pool_dir in sorted(p for p in queue_root.iterdir() if p.is_dir() and not p.name.startswith(".")):
+            for wf in sorted(pool_dir.glob("*.wait")):
+                try:
+                    fd = os.open(str(wf), os.O_RDWR)
+                except OSError:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    entry = {"pool": pool_dir.name, "ticket": wf.name}
+                    try:
+                        raw = wf.read_text(errors="replace").strip()
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            entry.update(parsed)
+                    except Exception:
+                        pass
+                    queued.append(entry)
+                finally:
+                    os.close(fd)
 
 def dir_mb(p: Path) -> float:
     total = 0
@@ -592,6 +950,7 @@ print(json.dumps({
     "hostname": os.uname().nodename,
     "fleet_root": str(root),
     "active_slots": active_slots,
+    "queued": queued,
     "run_count": run_count,
     "runs_mb": dir_mb(runs_dir),
     "cache_mb": dir_mb(root / "cache"),

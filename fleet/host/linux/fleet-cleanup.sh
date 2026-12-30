@@ -197,7 +197,7 @@ while cache_items and total_cache_bytes > max_cache_bytes:
     removed_cache += 1
 
 # 3b. Prune custom commit-built runtimes (ONLY git-* / local-* dirs; never touch pinned releases)
-# Skip custom runtime pruning whenever any host slot lock is currently held.
+# Skip custom runtime pruning whenever any host slot lock or queued waiter is currently active.
 any_slot_active = False
 locks_dir = root / "locks"
 if locks_dir.is_dir():
@@ -205,6 +205,14 @@ if locks_dir.is_dir():
         if is_locked(lf):
             any_slot_active = True
             break
+    queue_dir = locks_dir / "queue"
+    if not any_slot_active and queue_dir.is_dir():
+        for wf in queue_dir.glob("*/*.wait"):
+            if wf.parent.name.startswith("."):
+                continue
+            if is_locked(wf):
+                any_slot_active = True
+                break
 
 if runtimes_dir and runtimes_dir.is_dir() and not any_slot_active:
     custom_rts = []

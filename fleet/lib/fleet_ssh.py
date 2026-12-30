@@ -192,9 +192,12 @@ def push_file(host: HostConfig, local_path: Path, remote_path: str, *, executabl
     if host.transport == "local":
         dst = Path(host.expanded_local(remote_path))
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(local_path, dst)
+        # Atomic rename so replacing an active script (e.g. fleet-host.sh) never truncates a running shell's inode.
+        tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+        shutil.copy2(local_path, tmp)
         if executable:
-            dst.chmod(0o755)
+            tmp.chmod(0o755)
+        os.replace(tmp, dst)
         return
 
     if not host.is_windows:

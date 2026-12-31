@@ -1331,6 +1331,18 @@ def run_single_job(
                 cmd_parts.append("--gpu-exclusive")
             if not job.use_agent:
                 cmd_parts.append("--vanilla-server")
+            if job.server_bin:
+                cmd_parts += ["--server-bin", job.server_bin]
+            for sa in job.server_args:
+                cmd_parts += ["--server-arg", sa]
+            for se in job.server_env:
+                cmd_parts += ["--server-env", se]
+            if job.server_ready_pattern:
+                cmd_parts += ["--server-ready-pattern", job.server_ready_pattern]
+            if job.server_stop_mode and job.server_stop_mode != "stdin":
+                cmd_parts += ["--server-stop-mode", job.server_stop_mode]
+            if job.server_rcon_password:
+                cmd_parts += ["--server-rcon-password", job.server_rcon_password]
             if job.accept_eula:
                 cmd_parts.append("--accept-eula")
             if job.regex_logs:
@@ -1398,6 +1410,24 @@ def run_single_job(
                 ps_args.append("-GpuExclusive")
             if not job.use_agent:
                 ps_args.append("-VanillaServer")
+            if job.server_bin:
+                sb = job.server_bin.replace("'", "''")
+                ps_args.append(f"-ServerBin '{sb}'")
+            if job.server_args:
+                arr = ",".join("'" + a.replace("'", "''") + "'" for a in job.server_args)
+                ps_args.append(f"-ServerArgs @({arr})")
+            if job.server_env:
+                arr = ",".join("'" + e.replace("'", "''") + "'" for e in job.server_env)
+                ps_args.append(f"-ServerEnvs @({arr})")
+            if job.server_ready_pattern:
+                rp = job.server_ready_pattern.replace("'", "''")
+                ps_args.append(f"-ServerReadyPattern '{rp}'")
+            if job.server_stop_mode and job.server_stop_mode != "stdin":
+                sm = job.server_stop_mode.replace("'", "''")
+                ps_args.append(f"-ServerStopMode '{sm}'")
+            if job.server_rcon_password:
+                pw = job.server_rcon_password.replace("'", "''")
+                ps_args.append(f"-ServerRconPassword '{pw}'")
             if job.regex_logs:
                 ps_args.append("-RegexLogs")
             if job.mp_clients:
@@ -1636,6 +1666,24 @@ def run_single_job(
                 ps_args.append("-GpuExclusive")
             if not job.use_agent:
                 ps_args.append("-VanillaServer")
+            if job.server_bin:
+                sb = job.server_bin.replace("'", "''")
+                ps_args.append(f"-ServerBin '{sb}'")
+            if job.server_args:
+                arr = ",".join("'" + a.replace("'", "''") + "'" for a in job.server_args)
+                ps_args.append(f"-ServerArgs @({arr})")
+            if job.server_env:
+                arr = ",".join("'" + e.replace("'", "''") + "'" for e in job.server_env)
+                ps_args.append(f"-ServerEnvs @({arr})")
+            if job.server_ready_pattern:
+                rp = job.server_ready_pattern.replace("'", "''")
+                ps_args.append(f"-ServerReadyPattern '{rp}'")
+            if job.server_stop_mode and job.server_stop_mode != "stdin":
+                sm = job.server_stop_mode.replace("'", "''")
+                ps_args.append(f"-ServerStopMode '{sm}'")
+            if job.server_rcon_password:
+                pw = job.server_rcon_password.replace("'", "''")
+                ps_args.append(f"-ServerRconPassword '{pw}'")
             if job.regex_logs:
                 ps_args.append("-RegexLogs")
             if job.mp_clients:
@@ -2483,6 +2531,21 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
     parsed_max_fps = _parse_max_fps(args.max_fps, "--max-fps")
     if parsed_max_fps is not None and not ({"client", "multiplayer"} & set(kinds)):
         raise ValueError("--max-fps requires --kind client or --kind multiplayer")
+    has_custom_server_opts = bool(
+        args.server_bin
+        or args.server_arg
+        or args.server_env
+        or args.server_ready_pattern
+        or (args.server_stop_mode and args.server_stop_mode != "stdin")
+        or args.server_rcon_password
+    )
+    if has_custom_server_opts and "multiplayer" not in kinds:
+        raise ValueError("--server-bin / --server-arg / --server-env / --server-ready-pattern / --server-stop-mode / --server-rcon-password require --kind multiplayer")
+    if args.server_arg and not args.server_bin:
+        raise ValueError("--server-arg requires --server-bin")
+    for se in (args.server_env or []):
+        if "=" not in se:
+            raise ValueError(f"invalid --server-env (expected KEY=VAL): {se!r}")
 
     scenarios = args.scenario or [_default_smoke_scenario()]
     mods: list[str | None] = args.mod if args.mod else [None]
@@ -2625,6 +2688,17 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                     mp_use_agent = not (args.vanilla_server or args.no_agent)
                     if not mp_use_agent and mod_src:
                         raise ValueError("--vanilla-server/--no-agent in multiplayer mode cannot be combined with --mod")
+                    eff_server_bin: str | None = None
+                    if args.server_bin:
+                        if mod_src:
+                            raise ValueError("--server-bin in multiplayer mode cannot be combined with server --mod; use --client-mod for client mods")
+                        if host.transport == "local":
+                            sb_path = Path(os.path.expanduser(args.server_bin)).resolve()
+                            if not sb_path.is_file():
+                                raise FileNotFoundError(f"missing --server-bin: {sb_path}")
+                            eff_server_bin = str(sb_path)
+                        else:
+                            eff_server_bin = args.server_bin
                     raw_cmod = args.client_mod
                     client_mod_src: str | None = None
                     if raw_cmod is not None:
@@ -2661,6 +2735,12 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 op_clients=bool(args.op_clients),
                                 server_expect_logs=args.server_expect_log or [],
                                 server_forbid_logs=args.server_forbid_log or [],
+                                server_bin=eff_server_bin,
+                                server_args=list(args.server_arg or []),
+                                server_env=list(args.server_env or []),
+                                server_ready_pattern=args.server_ready_pattern,
+                                server_stop_mode=args.server_stop_mode or "stdin",
+                                server_rcon_password=args.server_rcon_password,
                                 level_type=args.level_type,
                                 level_seed=args.level_seed,
                                 jvm_args=args.jvm_arg or [],
@@ -2786,6 +2866,29 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
         raw_clients = entry.get("clients") or []
         entry_mp_clients = [_parse_client_spec(c, resolver=resolve_rel) for c in raw_clients]
         eff_use_agent = bool(entry.get("use_agent", True)) and not bool(entry.get("vanilla_server", False))
+        entry_server_bin = resolve_rel(entry.get("server_bin")) if entry.get("server_bin") else None
+        entry_server_args = [str(a) for a in (entry.get("server_args") or [])]
+        raw_senv = entry.get("server_env")
+        if isinstance(raw_senv, dict):
+            entry_server_env = [f"{k}={v}" for k, v in raw_senv.items()]
+        elif isinstance(raw_senv, list):
+            entry_server_env = [str(e) for e in raw_senv]
+        else:
+            entry_server_env = []
+        for se in entry_server_env:
+            if "=" not in se:
+                raise ValueError(f"matrix job '{entry.get('name') or i}': invalid server_env entry (expected KEY=VAL): {se!r}")
+        entry_server_ready_pattern = entry.get("server_ready_pattern")
+        entry_server_stop_mode = str(entry.get("server_stop_mode", "stdin"))
+        if entry_server_stop_mode not in {"stdin", "sigterm"}:
+            raise ValueError(f"matrix job '{entry.get('name') or i}': server_stop_mode must be 'stdin' or 'sigterm', got {entry_server_stop_mode!r}")
+        entry_server_rcon_password = entry.get("server_rcon_password")
+        if (entry_server_bin or entry_server_args or entry_server_env or entry_server_ready_pattern or entry_server_stop_mode != "stdin" or entry_server_rcon_password) and kind != "multiplayer":
+            raise ValueError(f"matrix job '{entry.get('name') or i}': server_bin/server_args/server_env/server_ready_pattern/server_stop_mode/server_rcon_password require kind='multiplayer'")
+        if entry_server_args and not entry_server_bin:
+            raise ValueError(f"matrix job '{entry.get('name') or i}': server_args requires server_bin")
+        if entry_server_bin and mod_src:
+            raise ValueError(f"matrix job '{entry.get('name') or i}': server_bin cannot be combined with server mod; use client_mod")
         if kind == "multiplayer" and not eff_use_agent and mod_src:
             raise ValueError(f"matrix job '{entry.get('name') or i}': vanilla_server/use_agent=false in multiplayer mode cannot be combined with mod")
         render = entry.get("render", cfg.defaults.get("render", "auto"))
@@ -2866,6 +2969,12 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         op_clients=bool(entry.get("op_clients", False)),
                         server_expect_logs=list(entry.get("server_expect_logs", [])),
                         server_forbid_logs=list(entry.get("server_forbid_logs", [])),
+                        server_bin=entry_server_bin,
+                        server_args=entry_server_args,
+                        server_env=entry_server_env,
+                        server_ready_pattern=str(entry_server_ready_pattern) if entry_server_ready_pattern else None,
+                        server_stop_mode=entry_server_stop_mode,
+                        server_rcon_password=str(entry_server_rcon_password) if entry_server_rcon_password else None,
                         level_type=str(entry.get("level_type", "flat")),
                         level_seed=str(entry["level_seed"]) if entry.get("level_seed") is not None else None,
                         jvm_args=list(entry.get("jvm_args", [])),
@@ -2974,6 +3083,12 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--mp-height", type=int, default=360, help="Multiplayer mode: client framebuffer height (default: 360)")
     pr.add_argument("--op-clients", action="store_true", help="Multiplayer mode: grant operator permissions to all clients on join")
     pr.add_argument("--vanilla-server", action="store_true", help="Multiplayer mode: launch dedicated server without Marrow's -javaagent (true vanilla server, no MPS1 pack-sync offer; incompatible with --mod)")
+    pr.add_argument("--server-bin", default=None, help="Multiplayer mode: launch a custom native/external server binary instead of Java server.jar (incompatible with server --mod; clients still support --client-mod)")
+    pr.add_argument("--server-arg", action="append", help="Multiplayer mode with --server-bin: argument forwarded to --server-bin (repeatable; supports {port}, {rcon_port}, {rcon_password}, {work_dir}, {world_dir}, {out_dir})")
+    pr.add_argument("--server-env", action="append", help="Multiplayer mode: extra KEY=VAL environment variable for the server process (repeatable; supports same placeholders)")
+    pr.add_argument("--server-ready-pattern", default=None, help="Multiplayer mode: regex matched against server stdout to detect readiness (default: 'Done \\(')")
+    pr.add_argument("--server-stop-mode", choices=["stdin", "sigterm"], default="stdin", help="Multiplayer mode: clean shutdown mechanism ('stdin' writes 'stop', 'sigterm' sends SIGTERM; default: stdin)")
+    pr.add_argument("--server-rcon-password", default=None, help="Multiplayer mode: explicit Source RCON password (enables RCON for server_cmd when paired with {rcon_port}; auto-generated if {rcon_port} is used without an explicit password)")
     pr.add_argument("--server-expect-log", action="append", help="Multiplayer mode: log pattern required specifically in dedicated server logs (repeatable)")
     pr.add_argument("--server-forbid-log", action="append", help="Multiplayer mode: log pattern forbidden specifically in dedicated server logs (repeatable)")
     pr.add_argument("--render", choices=["auto", "headless", "gpu", "software"], default="auto")
@@ -3054,6 +3169,10 @@ def _normalize_dash_values(argv: list[str]) -> list[str]:
         "--restart-forbid-log",
         "--server-expect-log",
         "--server-forbid-log",
+        "--server-arg",
+        "--server-env",
+        "--server-ready-pattern",
+        "--server-rcon-password",
         "--level-seed",
     }
     out: list[str] = []

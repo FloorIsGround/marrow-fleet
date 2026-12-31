@@ -2148,6 +2148,12 @@ PY
         POST_CMD_WAIT_SEC="1.0"
         OP_CLIENTS="0"
         VANILLA_SERVER="0"
+        SERVER_BIN=""
+        SERVER_ARGS=()
+        SERVER_ENVS=()
+        SERVER_READY_PATTERN=""
+        SERVER_STOP_MODE=""
+        SERVER_RCON_PASSWORD=""
         SOUND_TEST="0"
         MAX_FPS=""
         ACCEPT_EULA="${MARROW_FLEET_ACCEPT_EULA:-0}"
@@ -2189,6 +2195,12 @@ PY
                 --post-cmd-wait) POST_CMD_WAIT_SEC="$2"; shift 2 ;;
                 --op-clients) OP_CLIENTS="1"; shift ;;
                 --vanilla-server|--no-agent) VANILLA_SERVER="1"; shift ;;
+                --server-bin) SERVER_BIN="$2"; shift 2 ;;
+                --server-arg) SERVER_ARGS+=("$2"); shift 2 ;;
+                --server-env) SERVER_ENVS+=("$2"); shift 2 ;;
+                --server-ready-pattern) SERVER_READY_PATTERN="$2"; shift 2 ;;
+                --server-stop-mode) SERVER_STOP_MODE="$2"; shift 2 ;;
+                --server-rcon-password) SERVER_RCON_PASSWORD="$2"; shift 2 ;;
                 --sound-test) SOUND_TEST="1"; shift ;;
                 --max-fps) MAX_FPS="$2"; shift 2 ;;
                 --gpu-exclusive) GPU_EXCLUSIVE="1"; shift ;;
@@ -2257,6 +2269,12 @@ PY
         [[ -n "$LEVEL_SEED" ]] && MP_CMD+=(--level-seed "$LEVEL_SEED")
         [[ "$OP_CLIENTS" == "1" ]] && MP_CMD+=(--op-clients)
         [[ "$VANILLA_SERVER" == "1" ]] && MP_CMD+=(--vanilla-server)
+        [[ -n "$SERVER_BIN" ]] && MP_CMD+=(--server-bin "$SERVER_BIN")
+        for sa in "${SERVER_ARGS[@]+"${SERVER_ARGS[@]}"}"; do MP_CMD+=(--server-arg "$sa"); done
+        for se in "${SERVER_ENVS[@]+"${SERVER_ENVS[@]}"}"; do MP_CMD+=(--server-env "$se"); done
+        [[ -n "$SERVER_READY_PATTERN" ]] && MP_CMD+=(--server-ready-pattern "$SERVER_READY_PATTERN")
+        [[ -n "$SERVER_STOP_MODE" ]] && MP_CMD+=(--server-stop-mode "$SERVER_STOP_MODE")
+        [[ -n "$SERVER_RCON_PASSWORD" ]] && MP_CMD+=(--server-rcon-password "$SERVER_RCON_PASSWORD")
         [[ "$SOUND_TEST" == "1" ]] && MP_CMD+=(--sound-test)
         [[ -n "$MAX_FPS" ]] && MP_CMD+=(--max-fps "$MAX_FPS")
         [[ "$ACCEPT_EULA" == "1" || "$ACCEPT_EULA" == "true" ]] && MP_CMD+=(--accept-eula)

@@ -119,6 +119,12 @@ save-all flush and wait for "Saved the game" before reading (default false).
     parser.add_argument("--op-clients", action="store_true")
     parser.add_argument("--vanilla-server", action="store_true")
     parser.add_argument("--accept-eula", action="store_true")
+    parser.add_argument("--server-bin")
+    parser.add_argument("--server-arg", action="append", default=[])
+    parser.add_argument("--server-env", action="append", default=[])
+    parser.add_argument("--server-ready-pattern", default=r"Done \(")
+    parser.add_argument("--server-stop-mode", choices=["stdin", "sigterm"], default="stdin")
+    parser.add_argument("--server-rcon-password")
     parser.add_argument("--no-headless", action="store_true")
     parser.add_argument("--per-client-xvfb", action="store_true")
     parser.add_argument("--sound-test", action="store_true")
@@ -128,11 +134,14 @@ save-all flush and wait for "Saved the game" before reading (default false).
     for flag in ("server-cmd", "probe-jar", "jvm-arg", "mod-config", "expect-log", "forbid-log",
                  "server-expect-log", "server-forbid-log"):
         parser.add_argument("--" + flag, action="append", default=[])
-    # Fleet also passes JVM flags as separate arguments starting with '-'.
+    # Fleet also passes JVM/server flags as separate arguments starting with '-'.
+    dash_value_flags = {"--jvm-arg", "--server-arg", "--server-env", "--server-ready-pattern", "--server-rcon-password"}
     argv = iter(sys.argv[1:])
-    args = parser.parse_args(["--jvm-arg=" + next(argv, "") if x == "--jvm-arg" else x for x in argv])
+    args = parser.parse_args([f"{x}={next(argv, '')}" if x in dash_value_flags else x for x in argv])
     for key in ("out_dir", "tmp_dir", "prism_dir", "server_jar", "dll", "agent_jar", "bridge_jar"):
         setattr(args, key, getattr(args, key).expanduser().absolute())
+    if args.server_bin:
+        args.server_bin = os.path.abspath(os.path.expanduser(args.server_bin))
     if "/" in args.java_bin or "\\" in args.java_bin:
         args.java_bin = os.path.abspath(os.path.expanduser(args.java_bin))
     if args.clot:
@@ -151,6 +160,42 @@ def save(path, value):
 def offline_uuid(name):
     digest = hashlib.md5(("OfflinePlayer:" + name).encode("utf-8"), usedforsecurity=False).digest()
     return uuid.UUID(bytes=digest, version=3)
+
+
+def rcon_exec(host: str, port: int, password: str, command: str, timeout: float = 10.0) -> str:
+    """Execute one Source RCON command over loopback TCP and return its text response."""
+    def send_pkt(sock: socket.socket, req_id: int, ptype: int, body: str) -> None:
+        payload = struct.pack("<ii", req_id, ptype) + body.encode("utf-8") + b"\x00\x00"
+        sock.sendall(struct.pack("<i", len(payload)) + payload)
+
+    def recv_pkt(sock: socket.socket) -> tuple[int, int, str]:
+        hdr = b""
+        while len(hdr) < 4:
+            chunk = sock.recv(4 - len(hdr))
+            if not chunk:
+                raise EOFError("RCON connection closed while reading length")
+            hdr += chunk
+        length = struct.unpack("<i", hdr)[0]
+        if length < 10 or length > 1024 * 1024:
+            raise ValueError(f"invalid RCON packet length: {length}")
+        buf = b""
+        while len(buf) < length:
+            chunk = sock.recv(length - len(buf))
+            if not chunk:
+                raise EOFError("RCON connection closed while reading payload")
+            buf += chunk
+        req_id, ptype = struct.unpack("<ii", buf[:8])
+        return req_id, ptype, buf[8:-2].decode("utf-8", errors="replace")
+
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        send_pkt(sock, 1, 3, password)
+        auth_id, _ptype, _body = recv_pkt(sock)
+        if auth_id == -1:
+            raise RuntimeError("RCON authentication failed")
+        send_pkt(sock, 2, 2, command)
+        _resp_id, _resp_type, resp_body = recv_pkt(sock)
+        return resp_body
 
 
 def read_nbt(data):
@@ -450,19 +495,25 @@ class Session:
         self.barrier_lock = threading.Lock()
         self.command_lock = threading.RLock()
         self.errors = []
-        self.server_clot = args.clot or ""
+        self.server_clot = "" if args.server_bin else (args.clot or "")
         if args.no_client_clot:
             self.client_clot = ""
         elif args.client_clot is not None:
             self.client_clot = args.client_clot
         else:
             self.client_clot = self.server_clot
+        self.rcon_port = None
+        self.rcon_password = args.server_rcon_password or ""
+        self.rcon_log = args.out_dir / "rcon.log"
+        self.ready_re = re.compile(args.server_ready_pattern or r"Done \(", re.MULTILINE)
         self.status = dict(ready=False, ready_sec=None, exit_code=None)
         self.result = dict(ok=False, kind="multiplayer", host=socket.gethostname(),
                            os="windows" if IS_WINDOWS else "linux",
                            run_id=args.run_id, port=None, clot=self.server_clot,
                            server_clot=self.server_clot, client_clot=self.client_clot,
                            server_vanilla=bool(args.vanilla_server),
+                           server_bin=args.server_bin or "",
+                           server_stop_mode=args.server_stop_mode,
                            sound_test=bool(args.sound_test),
                            max_fps=args.max_fps,
                            server=self.status, clients={}, errors=self.errors, out_dir=str(args.out_dir))
@@ -537,9 +588,27 @@ class Session:
             raise ValueError("expected a single server command")
         with self.command_lock:
             self.check()
+            cmd_line = text.lstrip("/")
+            if self.rcon_port:
+                offset = self.console.stat().st_size if self.console.is_file() else 0
+                resp = rcon_exec("127.0.0.1", self.rcon_port, self.rcon_password, cmd_line, timeout=timeout)
+                with self.rcon_log.open("a", encoding="utf-8") as rf:
+                    rf.write(f"> {cmd_line}\n{resp}\n")
+                if expected is not None:
+                    self.until(
+                        lambda: self.matches(expected, resp + "\n" + read_log(self.console, offset)),
+                        monotonic() + timeout,
+                        f"server command {text!r} log {expected!r}",
+                    )
+                self.pause(delay)
+                return
+            if self.args.server_bin and self.args.server_stop_mode == "sigterm":
+                raise RuntimeError(
+                    f"server_cmd {text!r} requires RCON ({{rcon_port}}) or --server-stop-mode stdin when using --server-bin"
+                )
             # Match only output produced after this command, even for repeated 'list'.
             offset = self.console.stat().st_size
-            self.server.stdin.write(text.lstrip("/") + "\n")
+            self.server.stdin.write(cmd_line + "\n")
             self.server.stdin.flush()
             if expected is not None:
                 self.until(lambda: self.matches(expected, read_log(self.console, offset)),
@@ -564,6 +633,10 @@ class Session:
 
         if args.vanilla_server and self.server_clot:
             raise ValueError("--vanilla-server cannot be combined with server --clot")
+        if args.server_bin and args.clot:
+            raise ValueError("--server-bin cannot be combined with server --clot; use --client-mod for client mods")
+        if args.server_bin and not Path(args.server_bin).is_file():
+            raise FileNotFoundError(f"missing --server-bin: {args.server_bin}")
         env_eula = os.environ.get("MARROW_FLEET_ACCEPT_EULA", "").strip().lower() in {"1", "true", "yes"}
         if not (args.accept_eula or env_eula):
             raise ValueError(
@@ -590,6 +663,58 @@ class Session:
         for client in self.clients:
             client.prepare()
 
+    def _expand_server_placeholders(self, text):
+        repl = {
+            "{port}": str(self.port),
+            "{rcon_port}": str(self.rcon_port or 0),
+            "{rcon_password}": self.rcon_password or "",
+            "{work_dir}": str(self.root),
+            "{world_dir}": str(self.root / "world"),
+            "{out_dir}": str(self.args.out_dir),
+        }
+        out = text
+        for k, v in repl.items():
+            out = out.replace(k, v)
+        return out
+
+    def _uses_rcon(self):
+        args = self.args
+        if args.server_rcon_password:
+            return True
+        for item in (*args.server_arg, *args.server_env):
+            if "{rcon_port}" in item or "{rcon_password}" in item:
+                return True
+        return False
+
+    def _stage_ops_json(self):
+        ops = [
+            {
+                "uuid": str(offline_uuid(c.name)),
+                "name": c.name,
+                "level": 4,
+                "bypassesPlayerLimit": False,
+            }
+            for c in self.clients
+            if self.args.op_clients or c.scenario.get("op")
+        ]
+        if ops:
+            (self.root / "ops.json").write_text(json.dumps(ops, indent=2) + "\n", encoding="utf-8")
+
+    def _send_clean_stop(self, proc, label):
+        if proc.poll() is not None:
+            self.errors.append(f"{label} exited before stop")
+            return
+        if self.args.server_stop_mode == "sigterm":
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            proc.terminate()
+        else:
+            proc.stdin.write("stop\n")
+            proc.stdin.flush()
+
     def start_server(self, stage=1, timeout=None):
         args = self.args
         self.check()
@@ -597,13 +722,29 @@ class Session:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = self.result["port"] = sock.getsockname()[1]
+        if self._uses_rcon():
+            with socket.socket() as rsock:
+                rsock.bind(("127.0.0.1", 0))
+                self.rcon_port = self.result["rcon_port"] = rsock.getsockname()[1]
+            if not self.rcon_password:
+                self.rcon_password = secrets.token_hex(12)
         if stage == 1:
             (self.root / "eula.txt").write_text("eula=true\n")
+            if args.server_bin:
+                self._stage_ops_json()
             self.console = self.out / "console.log"
         else:
             self.console = self.out / f"console-stage{stage}.log"
         (self.root / "server.properties").write_text(properties(args, self.port))
-        if args.vanilla_server:
+        srv_env = os.environ.copy()
+        for kv in args.server_env:
+            if "=" not in kv:
+                raise ValueError(f"invalid --server-env (expected KEY=VAL): {kv!r}")
+            ek, ev = kv.split("=", 1)
+            srv_env[ek] = self._expand_server_placeholders(ev)
+        if args.server_bin:
+            cmd = [args.server_bin, *(self._expand_server_placeholders(a) for a in args.server_arg)]
+        elif args.vanilla_server:
             cmd = [args.java_bin, "-Xms512M", "-Xmx" + args.server_xmx, "-Xss8m",
                    *self.common_jvm, "-jar", str(args.server_jar), "nogui"]
         else:
@@ -613,10 +754,11 @@ class Session:
                    "-jar", str(args.server_jar), "nogui"]
         start = monotonic()
         with self.console.open("wb") as log:
-            self.server = subprocess.Popen(cmd, cwd=self.root, stdin=subprocess.PIPE, stdout=log,
+            self.server = subprocess.Popen(cmd, cwd=self.root, env=srv_env, stdin=subprocess.PIPE, stdout=log,
                                            stderr=subprocess.STDOUT, text=True, encoding="utf-8")
         self.server_generation = stage
-        self.until(lambda: "Done (" in read_log(self.console), start + eff_timeout, f"server stage {stage} ready")
+        self.until(lambda: self.ready_re.search(read_log(self.console)) is not None,
+                   start + eff_timeout, f"server stage {stage} ready")
         ready_sec = round(monotonic() - start, 3)
         if stage == 1:
             self.status.update(ready=True, ready_sec=ready_sec)
@@ -665,11 +807,7 @@ class Session:
                         sleep(0.3)
                 else:
                     try:
-                        if proc.poll() is None:
-                            proc.stdin.write("stop\n")
-                            proc.stdin.flush()
-                        else:
-                            self.errors.append(f"server stage {cur_stage} exited before stop")
+                        self._send_clean_stop(proc, f"server stage {cur_stage}")
                     except OSError as exc:
                         self.errors.append(f"server stage {cur_stage} stop: {exc}")
                     finally:
@@ -701,6 +839,7 @@ class Session:
         parts.extend(read_log(p) for _, p in self.stage_latests)
         parts.append(read_log(self.console))
         parts.append(read_log(self.root / "logs/latest.log"))
+        parts.append(read_log(self.rcon_log))
         return "\n".join(p for p in parts if p)
 
     def stop_server(self):
@@ -708,11 +847,7 @@ class Session:
             return
         proc = self.server
         try:
-            if proc.poll() is None:
-                proc.stdin.write("stop\n")
-                proc.stdin.flush()
-            else:
-                self.errors.append("server exited before stop")
+            self._send_clean_stop(proc, "server")
         except OSError as exc:
             self.errors.append(f"server stop: {exc}")
         finally:
@@ -744,7 +879,7 @@ class Session:
         else:
             if latest.exists():
                 shutil.copyfile(latest, self.out / "latest.log")
-            self.check_logs(read_log(self.console) + "\n" + read_log(latest),
+            self.check_logs(read_log(self.console) + "\n" + read_log(latest) + "\n" + read_log(self.rcon_log),
                             self.args.server_expect_log, self.args.server_forbid_log, self.errors)
 
     def drive(self):
@@ -1043,6 +1178,8 @@ class Client:
                 detail = " | ".join(dict.fromkeys(reasons))[:600] if reasons else "DisconnectedScreen during join"
                 self.report["disconnect_reason"] = detail
                 raise RuntimeError(f"DisconnectedScreen during join: {detail}")
+            if args.server_bin:
+                return state.get("in_world") is True and client.get("ready") is True
             return (state.get("in_world") is True and client.get("ready") is True
                     and self.player_event("joined", offset))
 
@@ -1050,7 +1187,7 @@ class Client:
         self.joined = True
         self.joined_gen = s.server_generation
         self.report["joins"] += 1
-        if args.op_clients or self.scenario.get("op"):
+        if (args.op_clients or self.scenario.get("op")) and not args.server_bin:
             s.command("op " + self.name, args.cmd_delay)
 
     def disconnect(self, timeout):
@@ -1096,6 +1233,11 @@ class Client:
                     shutil.copyfileobj(src, dst)
         if self.joined:
             if server_restarted:
+                self.report["disconnects"] += 1
+            elif self.args.server_bin:
+                sleep(0.2)
+                if self.session.server is None or self.session.server.poll() is not None:
+                    raise RuntimeError("server exited before disconnect settled")
                 self.report["disconnects"] += 1
             else:
                 # Other workers may already have cancelled. Still verify this JVM left.

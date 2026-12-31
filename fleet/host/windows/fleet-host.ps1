@@ -13,6 +13,12 @@ param(
   [string]$ClientClot = "",
   [switch]$NoClientClot,
   [switch]$VanillaServer,
+  [string]$ServerBin = "",
+  [string[]]$ServerArgs = @(),
+  [string[]]$ServerEnvs = @(),
+  [string]$ServerReadyPattern = "",
+  [string]$ServerStopMode = "",
+  [string]$ServerRconPassword = "",
   [switch]$OpClients,
   [string]$ClientXmx = "1536M",
   [int]$MpWidth = 640,
@@ -1559,6 +1565,12 @@ motd=marrow-fleet $RunId
       if ($ClientClot) { $mpArgs += @("--client-clot", $ClientClot) }
       if ($NoClientClot) { $mpArgs += "--no-client-clot" }
       if ($VanillaServer -or $NoAgent) { $mpArgs += "--vanilla-server" }
+      if ($ServerBin) { $mpArgs += @("--server-bin", $ServerBin) }
+      foreach ($sa in $ServerArgs) { if ($null -ne $sa -and $sa -ne "") { $mpArgs += @("--server-arg", $sa) } }
+      foreach ($se in $ServerEnvs) { if ($se) { $mpArgs += @("--server-env", $se) } }
+      if ($ServerReadyPattern) { $mpArgs += @("--server-ready-pattern", $ServerReadyPattern) }
+      if ($ServerStopMode) { $mpArgs += @("--server-stop-mode", $ServerStopMode) }
+      if ($ServerRconPassword) { $mpArgs += @("--server-rcon-password", $ServerRconPassword) }
       if ($LevelSeed) { $mpArgs += @("--level-seed", $LevelSeed) }
       if ($OpClients) { $mpArgs += "--op-clients" }
       if ($SoundTest) { $mpArgs += "--sound-test" }

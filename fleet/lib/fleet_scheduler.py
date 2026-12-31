@@ -44,6 +44,12 @@ class FleetJob:
     op_clients: bool = False
     server_expect_logs: list[str] = field(default_factory=list)
     server_forbid_logs: list[str] = field(default_factory=list)
+    server_bin: str | None = None
+    server_args: list[str] = field(default_factory=list)
+    server_env: list[str] = field(default_factory=list)
+    server_ready_pattern: str | None = None
+    server_stop_mode: str = "stdin"
+    server_rcon_password: str | None = None
     level_type: str = "flat"
     level_seed: str | None = None
     jvm_args: list[str] = field(default_factory=list)

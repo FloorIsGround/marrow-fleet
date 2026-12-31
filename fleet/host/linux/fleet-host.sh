@@ -2154,6 +2154,7 @@ PY
         SERVER_READY_PATTERN=""
         SERVER_STOP_MODE=""
         SERVER_RCON_PASSWORD=""
+        EXTERNAL_SERVER=""
         SOUND_TEST="0"
         MAX_FPS=""
         ACCEPT_EULA="${MARROW_FLEET_ACCEPT_EULA:-0}"
@@ -2201,6 +2202,7 @@ PY
                 --server-ready-pattern) SERVER_READY_PATTERN="$2"; shift 2 ;;
                 --server-stop-mode) SERVER_STOP_MODE="$2"; shift 2 ;;
                 --server-rcon-password) SERVER_RCON_PASSWORD="$2"; shift 2 ;;
+                --external-server) EXTERNAL_SERVER="$2"; shift 2 ;;
                 --sound-test) SOUND_TEST="1"; shift ;;
                 --max-fps) MAX_FPS="$2"; shift 2 ;;
                 --gpu-exclusive) GPU_EXCLUSIVE="1"; shift ;;
@@ -2275,6 +2277,7 @@ PY
         [[ -n "$SERVER_READY_PATTERN" ]] && MP_CMD+=(--server-ready-pattern "$SERVER_READY_PATTERN")
         [[ -n "$SERVER_STOP_MODE" ]] && MP_CMD+=(--server-stop-mode "$SERVER_STOP_MODE")
         [[ -n "$SERVER_RCON_PASSWORD" ]] && MP_CMD+=(--server-rcon-password "$SERVER_RCON_PASSWORD")
+        [[ -n "$EXTERNAL_SERVER" ]] && MP_CMD+=(--external-server "$EXTERNAL_SERVER")
         [[ "$SOUND_TEST" == "1" ]] && MP_CMD+=(--sound-test)
         [[ -n "$MAX_FPS" ]] && MP_CMD+=(--max-fps "$MAX_FPS")
         [[ "$ACCEPT_EULA" == "1" || "$ACCEPT_EULA" == "true" ]] && MP_CMD+=(--accept-eula)

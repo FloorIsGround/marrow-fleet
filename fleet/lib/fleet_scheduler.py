@@ -50,6 +50,7 @@ class FleetJob:
     server_ready_pattern: str | None = None
     server_stop_mode: str = "stdin"
     server_rcon_password: str | None = None
+    external_server: str | None = None
     level_type: str = "flat"
     level_seed: str | None = None
     jvm_args: list[str] = field(default_factory=list)

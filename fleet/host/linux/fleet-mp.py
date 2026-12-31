@@ -125,6 +125,7 @@ save-all flush and wait for "Saved the game" before reading (default false).
     parser.add_argument("--server-ready-pattern", default=r"Done \(")
     parser.add_argument("--server-stop-mode", choices=["stdin", "sigterm"], default="stdin")
     parser.add_argument("--server-rcon-password")
+    parser.add_argument("--external-server")
     parser.add_argument("--no-headless", action="store_true")
     parser.add_argument("--per-client-xvfb", action="store_true")
     parser.add_argument("--sound-test", action="store_true")
@@ -160,6 +161,31 @@ def save(path, value):
 def offline_uuid(name):
     digest = hashlib.md5(("OfflinePlayer:" + name).encode("utf-8"), usedforsecurity=False).digest()
     return uuid.UUID(bytes=digest, version=3)
+
+
+def parse_host_port(spec: str) -> tuple[str, int]:
+    raw = (spec or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise ValueError(f"invalid --external-server (expected host:port): {spec!r}")
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end <= 1 or end + 1 >= len(raw) or raw[end + 1] != ":":
+            raise ValueError(f"invalid --external-server IPv6 address (expected [host]:port): {spec!r}")
+        host = raw[1:end]
+        port_s = raw[end + 2:]
+    else:
+        if ":" not in raw:
+            raise ValueError(f"invalid --external-server (expected host:port): {spec!r}")
+        host, port_s = raw.rsplit(":", 1)
+    if not host:
+        raise ValueError(f"invalid --external-server host: {spec!r}")
+    try:
+        port = int(port_s)
+    except ValueError as exc:
+        raise ValueError(f"invalid --external-server port: {spec!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"invalid --external-server port (expected 1..65535): {port}")
+    return host, port
 
 
 def rcon_exec(host: str, port: int, password: str, command: str, timeout: float = 10.0) -> str:
@@ -495,24 +521,38 @@ class Session:
         self.barrier_lock = threading.Lock()
         self.command_lock = threading.RLock()
         self.errors = []
-        self.server_clot = "" if args.server_bin else (args.clot or "")
+        self.server_clot = "" if (args.server_bin or args.external_server) else (args.clot or "")
         if args.no_client_clot:
             self.client_clot = ""
         elif args.client_clot is not None:
             self.client_clot = args.client_clot
         else:
             self.client_clot = self.server_clot
+        self.external_host = None
+        self.external_port = None
+        self.connect_host = "127.0.0.1"
+        if args.external_server:
+            self.external_host, self.external_port = parse_host_port(args.external_server)
+            self.connect_host = self.external_host
+            self.port = self.external_port
+        else:
+            self.port = None
         self.rcon_port = None
         self.rcon_password = args.server_rcon_password or ""
         self.rcon_log = args.out_dir / "rcon.log"
         self.ready_re = re.compile(args.server_ready_pattern or r"Done \(", re.MULTILINE)
-        self.status = dict(ready=False, ready_sec=None, exit_code=None)
+        self.status = (
+            dict(ready=True, ready_sec=0.0, exit_code=0, external=True)
+            if args.external_server
+            else dict(ready=False, ready_sec=None, exit_code=None)
+        )
         self.result = dict(ok=False, kind="multiplayer", host=socket.gethostname(),
                            os="windows" if IS_WINDOWS else "linux",
-                           run_id=args.run_id, port=None, clot=self.server_clot,
+                           run_id=args.run_id, port=self.port, clot=self.server_clot,
                            server_clot=self.server_clot, client_clot=self.client_clot,
                            server_vanilla=bool(args.vanilla_server),
                            server_bin=args.server_bin or "",
+                           external_server=args.external_server or "",
                            server_stop_mode=args.server_stop_mode,
                            sound_test=bool(args.sound_test),
                            max_fps=args.max_fps,
@@ -584,6 +624,8 @@ class Session:
                 errors.append(f"expected log missing: {pattern}")
 
     def command(self, text, delay, expected=None, timeout=10):
+        if self.args.external_server:
+            raise ValueError("server_cmd is not supported with --external-server")
         if "\n" in text or "\r" in text or not text.strip():
             raise ValueError("expected a single server command")
         with self.command_lock:
@@ -631,6 +673,9 @@ class Session:
             self.clients.append(client)
             self.result["clients"][name] = client.report
 
+        if args.external_server:
+            if args.server_bin or args.vanilla_server or args.clot or args.server_cmd or args.op_clients or args.server_expect_log or args.server_forbid_log:
+                raise ValueError("--external-server cannot be combined with local server options (--server-bin, --vanilla-server, server --clot, --server-cmd, --op-clients, --server-expect-log, --server-forbid-log)")
         if args.vanilla_server and self.server_clot:
             raise ValueError("--vanilla-server cannot be combined with server --clot")
         if args.server_bin and args.clot:
@@ -718,6 +763,9 @@ class Session:
     def start_server(self, stage=1, timeout=None):
         args = self.args
         self.check()
+        if args.external_server:
+            self.server_generation = stage
+            return 0.0
         eff_timeout = args.timeout if timeout is None else timeout
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -782,6 +830,8 @@ class Session:
             self.stage_latests.append((stage, dst))
 
     def restart_server(self, mode="clean", flush=False, timeout=None):
+        if self.args.external_server:
+            raise ValueError("restart_server is not supported with --external-server")
         if mode not in ("clean", "kill"):
             raise ValueError(f"restart_server mode must be 'clean' or 'kill', got {mode!r}")
         eff_timeout = self.args.timeout if timeout is None else timeout
@@ -843,7 +893,7 @@ class Session:
         return "\n".join(p for p in parts if p)
 
     def stop_server(self):
-        if self.server is None:
+        if self.args.external_server or self.server is None:
             return
         proc = self.server
         try:
@@ -1117,7 +1167,7 @@ class Client:
                "--version", args.mc, "--gameDir", str(root), "--assetsDir", str(args.prism_dir / "assets"),
                "--assetIndex", s.asset_index, "--uuid", self.uuid, "--accessToken", "0",
                "--userType", "msa", "--versionType", "release", "--width", str(args.width),
-               "--height", str(args.height), "--quickPlayMultiplayer", f"127.0.0.1:{s.port}"]
+               "--height", str(args.height), "--quickPlayMultiplayer", f"{s.connect_host}:{s.port}"]
         self.number = len(self.report["exit_codes"]) + 1
         self._start_xvfb(min(15, timeout))
         env = dict(os.environ, ALSOFT_DRIVERS="null", TMPDIR=str(root), TMP=str(root), TEMP=str(root))
@@ -1135,7 +1185,7 @@ class Client:
                 env.update(VK_ICD_FILENAMES=args.vk_icd, VK_DRIVER_FILES=args.vk_icd)
         self.console = self.out / f"console-session{self.number}.log"
         self.joined = False
-        offset = s.console.stat().st_size
+        offset = s.console.stat().st_size if s.console.is_file() else 0
         deadline = monotonic() + timeout
         with self.console.open("wb") as log:
             self.proc = subprocess.Popen(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL,
@@ -1178,7 +1228,7 @@ class Client:
                 detail = " | ".join(dict.fromkeys(reasons))[:600] if reasons else "DisconnectedScreen during join"
                 self.report["disconnect_reason"] = detail
                 raise RuntimeError(f"DisconnectedScreen during join: {detail}")
-            if args.server_bin:
+            if args.server_bin or args.external_server:
                 return state.get("in_world") is True and client.get("ready") is True
             return (state.get("in_world") is True and client.get("ready") is True
                     and self.player_event("joined", offset))
@@ -1187,7 +1237,7 @@ class Client:
         self.joined = True
         self.joined_gen = s.server_generation
         self.report["joins"] += 1
-        if (args.op_clients or self.scenario.get("op")) and not args.server_bin:
+        if (args.op_clients or self.scenario.get("op")) and not (args.server_bin or args.external_server):
             s.command("op " + self.name, args.cmd_delay)
 
     def disconnect(self, timeout):
@@ -1232,7 +1282,7 @@ class Client:
                 with part.open("rb") as src, (self.out / f"{kind}.log").open("ab") as dst:
                     shutil.copyfileobj(src, dst)
         if self.joined:
-            if server_restarted:
+            if server_restarted or self.args.external_server:
                 self.report["disconnects"] += 1
             elif self.args.server_bin:
                 sleep(0.2)
@@ -1249,6 +1299,8 @@ class Client:
 
     def logs(self, target):
         if target == "server":
+            if self.args.external_server:
+                raise ValueError("target='server' logs are unavailable with --external-server")
             return self.session.all_server_logs()
         if target != "client":
             raise ValueError(f"unknown log target {target!r}")
@@ -1273,6 +1325,8 @@ class Client:
             self.session.pause(.1)
 
     def assert_entity(self, step, timeout):
+        if self.args.external_server:
+            raise ValueError(f"{step['type']} is not supported with --external-server")
         target = step["entity"]
         player = step.get("player", self.name)
         if not isinstance(target, str) or not re.fullmatch(r"[a-z0-9_.-]+:[a-z0-9_./-]+", target):

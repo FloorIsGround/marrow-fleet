@@ -1343,6 +1343,8 @@ def run_single_job(
                 cmd_parts += ["--server-stop-mode", job.server_stop_mode]
             if job.server_rcon_password:
                 cmd_parts += ["--server-rcon-password", job.server_rcon_password]
+            if job.external_server:
+                cmd_parts += ["--external-server", job.external_server]
             if job.accept_eula:
                 cmd_parts.append("--accept-eula")
             if job.regex_logs:
@@ -1428,6 +1430,9 @@ def run_single_job(
             if job.server_rcon_password:
                 pw = job.server_rcon_password.replace("'", "''")
                 ps_args.append(f"-ServerRconPassword '{pw}'")
+            if job.external_server:
+                es = job.external_server.replace("'", "''")
+                ps_args.append(f"-ExternalServer '{es}'")
             if job.regex_logs:
                 ps_args.append("-RegexLogs")
             if job.mp_clients:
@@ -1684,6 +1689,9 @@ def run_single_job(
             if job.server_rcon_password:
                 pw = job.server_rcon_password.replace("'", "''")
                 ps_args.append(f"-ServerRconPassword '{pw}'")
+            if job.external_server:
+                es = job.external_server.replace("'", "''")
+                ps_args.append(f"-ExternalServer '{es}'")
             if job.regex_logs:
                 ps_args.append("-RegexLogs")
             if job.mp_clients:
@@ -2496,6 +2504,32 @@ def _compute_gpu_exclusive(
     return False
 
 
+def _validate_external_server(raw: Any, context: str = "--external-server") -> str | None:
+    if raw is None or raw == "":
+        return None
+    s = str(raw).strip()
+    if not s or any(ch.isspace() for ch in s):
+        raise ValueError(f"{context} must be host:port, got {raw!r}")
+    if s.startswith("["):
+        end = s.find("]")
+        if end <= 1 or end + 1 >= len(s) or s[end + 1] != ":":
+            raise ValueError(f"{context} IPv6 address must be [host]:port, got {raw!r}")
+        host, port_s = s[1:end], s[end + 2:]
+    else:
+        if ":" not in s:
+            raise ValueError(f"{context} must be host:port, got {raw!r}")
+        host, port_s = s.rsplit(":", 1)
+    if not host:
+        raise ValueError(f"{context} host cannot be empty: {raw!r}")
+    try:
+        port = int(port_s)
+    except ValueError as exc:
+        raise ValueError(f"{context} port must be an integer 1..65535, got {raw!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"{context} port must be in 1..65535, got {port}")
+    return s
+
+
 def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
     hosts = cfg.select_hosts(args.hosts)
     eula_ok = bool(cfg.accept_mojang_eula or getattr(args, "accept_mojang_eula", False))
@@ -2541,6 +2575,19 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
     )
     if has_custom_server_opts and "multiplayer" not in kinds:
         raise ValueError("--server-bin / --server-arg / --server-env / --server-ready-pattern / --server-stop-mode / --server-rcon-password require --kind multiplayer")
+    parsed_external_server = _validate_external_server(args.external_server, "--external-server")
+    if parsed_external_server and "multiplayer" not in kinds:
+        raise ValueError("--external-server requires --kind multiplayer")
+    if parsed_external_server and (
+        has_custom_server_opts
+        or args.vanilla_server
+        or args.no_agent
+        or args.op_clients
+        or (args.server_cmd or [])
+        or (args.server_expect_log or [])
+        or (args.server_forbid_log or [])
+    ):
+        raise ValueError("--external-server cannot be combined with local server options (--server-bin, --vanilla-server, --server-cmd, --op-clients, --server-expect-log, --server-forbid-log)")
     if args.server_arg and not args.server_bin:
         raise ValueError("--server-arg requires --server-bin")
     for se in (args.server_env or []):
@@ -2688,6 +2735,8 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                     mp_use_agent = not (args.vanilla_server or args.no_agent)
                     if not mp_use_agent and mod_src:
                         raise ValueError("--vanilla-server/--no-agent in multiplayer mode cannot be combined with --mod")
+                    if parsed_external_server and mod_src:
+                        raise ValueError("--external-server in multiplayer mode cannot be combined with server --mod; use --client-mod for client mods")
                     eff_server_bin: str | None = None
                     if args.server_bin:
                         if mod_src:
@@ -2741,6 +2790,7 @@ def cmd_run(cfg: FleetConfig, args: argparse.Namespace) -> int:
                                 server_ready_pattern=args.server_ready_pattern,
                                 server_stop_mode=args.server_stop_mode or "stdin",
                                 server_rcon_password=args.server_rcon_password,
+                                external_server=parsed_external_server,
                                 level_type=args.level_type,
                                 level_seed=args.level_seed,
                                 jvm_args=args.jvm_arg or [],
@@ -2883,6 +2933,24 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
         if entry_server_stop_mode not in {"stdin", "sigterm"}:
             raise ValueError(f"matrix job '{entry.get('name') or i}': server_stop_mode must be 'stdin' or 'sigterm', got {entry_server_stop_mode!r}")
         entry_server_rcon_password = entry.get("server_rcon_password")
+        entry_external_server = _validate_external_server(entry.get("external_server"), f"matrix job '{entry.get('name') or i}' external_server")
+        if entry_external_server and kind != "multiplayer":
+            raise ValueError(f"matrix job '{entry.get('name') or i}': external_server requires kind='multiplayer'")
+        if entry_external_server and (
+            mod_src
+            or entry_server_bin
+            or entry_server_args
+            or entry_server_env
+            or entry_server_ready_pattern
+            or entry_server_stop_mode != "stdin"
+            or entry_server_rcon_password
+            or bool(entry.get("vanilla_server", False))
+            or bool(entry.get("op_clients", False))
+            or bool(entry.get("server_cmds"))
+            or bool(entry.get("server_expect_logs"))
+            or bool(entry.get("server_forbid_logs"))
+        ):
+            raise ValueError(f"matrix job '{entry.get('name') or i}': external_server cannot be combined with local server options or server mod (use client_mod)")
         if (entry_server_bin or entry_server_args or entry_server_env or entry_server_ready_pattern or entry_server_stop_mode != "stdin" or entry_server_rcon_password) and kind != "multiplayer":
             raise ValueError(f"matrix job '{entry.get('name') or i}': server_bin/server_args/server_env/server_ready_pattern/server_stop_mode/server_rcon_password require kind='multiplayer'")
         if entry_server_args and not entry_server_bin:
@@ -2975,6 +3043,7 @@ def cmd_matrix(cfg: FleetConfig, args: argparse.Namespace) -> int:
                         server_ready_pattern=str(entry_server_ready_pattern) if entry_server_ready_pattern else None,
                         server_stop_mode=entry_server_stop_mode,
                         server_rcon_password=str(entry_server_rcon_password) if entry_server_rcon_password else None,
+                        external_server=entry_external_server,
                         level_type=str(entry.get("level_type", "flat")),
                         level_seed=str(entry["level_seed"]) if entry.get("level_seed") is not None else None,
                         jvm_args=list(entry.get("jvm_args", [])),
@@ -3089,6 +3158,7 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--server-ready-pattern", default=None, help="Multiplayer mode: regex matched against server stdout to detect readiness (default: 'Done \\(')")
     pr.add_argument("--server-stop-mode", choices=["stdin", "sigterm"], default="stdin", help="Multiplayer mode: clean shutdown mechanism ('stdin' writes 'stop', 'sigterm' sends SIGTERM; default: stdin)")
     pr.add_argument("--server-rcon-password", default=None, help="Multiplayer mode: explicit Source RCON password (enables RCON for server_cmd when paired with {rcon_port}; auto-generated if {rcon_port} is used without an explicit password)")
+    pr.add_argument("--external-server", default=None, help="Multiplayer mode: connect clients directly to an already-running external server at host:port (skips local server launch/stop; e.g. 127.0.0.1:<ligament_join_port>)")
     pr.add_argument("--server-expect-log", action="append", help="Multiplayer mode: log pattern required specifically in dedicated server logs (repeatable)")
     pr.add_argument("--server-forbid-log", action="append", help="Multiplayer mode: log pattern forbidden specifically in dedicated server logs (repeatable)")
     pr.add_argument("--render", choices=["auto", "headless", "gpu", "software"], default="auto")

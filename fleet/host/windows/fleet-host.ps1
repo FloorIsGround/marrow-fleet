@@ -19,6 +19,7 @@ param(
   [string]$ServerReadyPattern = "",
   [string]$ServerStopMode = "",
   [string]$ServerRconPassword = "",
+  [string]$ExternalServer = "",
   [switch]$OpClients,
   [string]$ClientXmx = "1536M",
   [int]$MpWidth = 640,
@@ -1571,6 +1572,7 @@ motd=marrow-fleet $RunId
       if ($ServerReadyPattern) { $mpArgs += @("--server-ready-pattern", $ServerReadyPattern) }
       if ($ServerStopMode) { $mpArgs += @("--server-stop-mode", $ServerStopMode) }
       if ($ServerRconPassword) { $mpArgs += @("--server-rcon-password", $ServerRconPassword) }
+      if ($ExternalServer) { $mpArgs += @("--external-server", $ExternalServer) }
       if ($LevelSeed) { $mpArgs += @("--level-seed", $LevelSeed) }
       if ($OpClients) { $mpArgs += "--op-clients" }
       if ($SoundTest) { $mpArgs += "--sound-test" }

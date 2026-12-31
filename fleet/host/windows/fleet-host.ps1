@@ -90,6 +90,18 @@ $MarrowRuntimeDir = if ($MarrowRuntimeDirOverride) { $MarrowRuntimeDirOverride }
 $PrismDir         = if ($hostCfg -and $hostCfg.prism_dir)          { $hostCfg.prism_dir }          else { Join-Path $FleetRoot "mc-cache\prism" }
 $JavaBin          = if ($hostCfg -and $hostCfg.java_bin)           { $hostCfg.java_bin }           else { "C:\Program Files\Java\jdk-25\bin\java.exe" }
 $BloodBin         = if ($hostCfg -and $hostCfg.blood_bin)          { $hostCfg.blood_bin }          else { Join-Path $FleetRoot "blood\0.0.25\bin\blood.exe" }
+$rtReleaseJson    = Join-Path $MarrowRuntimeDir "release.json"
+if (Test-Path $rtReleaseJson) {
+  try {
+    $rtMeta = Get-Content -Raw $rtReleaseJson | ConvertFrom-Json
+    if ($rtMeta -and $rtMeta.blood) {
+      $candBlood = Join-Path $FleetRoot ("blood\" + ("$($rtMeta.blood)".Trim()) + "\bin\blood.exe")
+      if (Test-Path $candBlood) {
+        $BloodBin = $candBlood
+      }
+    }
+  } catch {}
+}
 $MarrowBin        = Join-Path $MarrowRuntimeDir "bin\marrow.exe"
 $MarrowDll        = Join-Path $MarrowRuntimeDir "lib\marrow.dll"
 $MarrowAgentJar   = Join-Path $MarrowRuntimeDir "lib\marrow-agent-core.jar"

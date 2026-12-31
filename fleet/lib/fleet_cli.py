@@ -162,10 +162,30 @@ def deploy_host_scripts(cfg: FleetConfig, host: HostConfig) -> None:
             push_file(host, rc, f"{root}\\retention.json")
 
 
-def _build_local_linux_marrow_for_cpu(cfg: FleetConfig, target_cpu: str, version: str | None = None) -> Path:
+def _runtime_blood_version(rt_dir: Path, fallback: str | None = None) -> str | None:
+    """Resolve the Blood toolchain version pinned by a Marrow runtime directory's metadata."""
+    for fname, key in (("release.json", "blood"), ("fleet-runtime.json", "blood_version")):
+        fp = rt_dir / fname
+        if fp.is_file():
+            try:
+                val = json.loads(fp.read_text(encoding="utf-8")).get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            except Exception:
+                pass
+    return fallback
+
+
+def _build_local_linux_marrow_for_cpu(
+    cfg: FleetConfig,
+    target_cpu: str,
+    version: str | None = None,
+    blood_version: str | None = None,
+) -> Path:
     """Cross-compile marrow + libmarrow.so at tag v<version> for target_cpu (e.g. x86-64-v2 for Ivy Bridge)."""
     ver = (version or cfg.marrow_version).lstrip("v")
     tag = f"v{ver}"
+    eff_blood = (blood_version or cfg.blood_version).strip()
     local_host = cfg.controller_host
     cache_rt = Path(local_host.resolved_fleet_root) / "cache" / "runtimes" / f"{ver}-linux-{target_cpu}"
     bin_path = cache_rt / "bin" / "marrow"
@@ -174,7 +194,7 @@ def _build_local_linux_marrow_for_cpu(cfg: FleetConfig, target_cpu: str, version
         log(f"[build/marrow-{target_cpu}] cache hit: {cache_rt}")
         return cache_rt
 
-    log(f"[build/marrow-{target_cpu}] compiling Marrow {tag} on {local_host.name} with BLOOD_CPU={target_cpu}...")
+    log(f"[build/marrow-{target_cpu}] compiling Marrow {tag} on {local_host.name} with BLOOD_CPU={target_cpu} (blood {eff_blood})...")
     blood_bin = Path(local_host.resolved_blood_bin or "~/.blood/bin/blood")
     base_cc = Path.home() / ".local/bin/clang-blood"
     base_cc_str = str(base_cc) if base_cc.is_file() else (shutil.which("clang") or "clang")
@@ -205,7 +225,7 @@ def _build_local_linux_marrow_for_cpu(cfg: FleetConfig, target_cpu: str, version
 
         env = os.environ.copy()
         env["PATH"] = f"{blood_bin.parent}:{env.get('PATH', '')}"
-        env["BLOOD_TOOLCHAIN"] = cfg.blood_version
+        env["BLOOD_TOOLCHAIN"] = eff_blood
         env["BLOOD_CPU"] = target_cpu
         env["BLOOD_CC"] = str(cc_wrap)
         env["BLOOD_CACHE_DIR"] = str(bcache)
@@ -277,15 +297,24 @@ tar -xzf "$TMP_D/$SDK" -C "$RT_DIR/sdk"
 cp "$TMP_D/marrow-agent-core.jar" "$RT_DIR/lib/marrow-agent-core.jar"
 cp "$TMP_D/marrow-bridge-core.jar" "$RT_DIR/lib/marrow-bridge-core.jar"
 cp "$TMP_D/release.json" "$RT_DIR/release.json"
+RELEASE_BLOOD="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("blood",""))' "$RT_DIR/release.json" 2>/dev/null || true)"
+echo "FLEET_RELEASE_BLOOD=$RELEASE_BLOOD"
 {verify_cmd}
 """
     res = run_linux(host, script, timeout=300)
     if not res.ok():
         raise RuntimeError(f"[{host.name}] install marrow {ver} failed:\n{res.stdout}\n{res.stderr}")
 
+    rel_blood: str | None = None
+    for line in res.stdout.splitlines():
+        if line.startswith("FLEET_RELEASE_BLOOD="):
+            cand = line.split("=", 1)[1].strip()
+            if cand:
+                rel_blood = cand
+
     if need_custom_native:
         assert host.blood_cpu
-        built_dir = _build_local_linux_marrow_for_cpu(cfg, host.blood_cpu, version=ver)
+        built_dir = _build_local_linux_marrow_for_cpu(cfg, host.blood_cpu, version=ver, blood_version=rel_blood)
         push_file(host, built_dir / "bin" / "marrow", f"{rt_dir}/bin/marrow", executable=True)
         push_file(host, built_dir / "lib" / "libmarrow.so", f"{rt_dir}/lib/libmarrow.so", executable=True)
         ver_chk = run_linux(host, f"{shlex.quote(rt_dir + '/bin/marrow')} --version", timeout=30)
@@ -352,20 +381,32 @@ if ($needMarrow) {{
   Write-Output ("marrow {mver} already installed at $rtDir")
 }}
 
-$bloodRoot = '{blood_root}'
+$wantBlood = '{bver}'
+$rtRelJson = Join-Path $rtDir 'release.json'
+if (Test-Path $rtRelJson) {{
+  try {{
+    $rtMeta = Get-Content -Raw $rtRelJson | ConvertFrom-Json
+    if ($rtMeta -and $rtMeta.blood) {{
+      $candBlood = "$($rtMeta.blood)".Trim()
+      if ($candBlood) {{ $wantBlood = $candBlood }}
+    }}
+  }} catch {{}}
+}}
+$bloodRoot = Join-Path '{host.fleet_root}\\blood' $wantBlood
 $bloodExe = Join-Path $bloodRoot 'bin\\blood.exe'
 $needBlood = $true
 if (Test-Path $bloodExe) {{
   $bv = (& $bloodExe --version 2>&1 | Out-String)
-  if ($bv -match '{bver}') {{ $needBlood = $false }}
+  if ($bv -match [regex]::Escape($wantBlood)) {{ $needBlood = $false }}
 }}
 
 if ($needBlood) {{
   $tmp = Join-Path '{host.fleet_root}\\tmp' ("inst-blood-" + [guid]::NewGuid().ToString("N").Substring(0,8))
   New-Item -ItemType Directory -Force $tmp | Out-Null
   try {{
-    $base = "https://github.com/anomalyco/blood/releases/download/{btag}"
-    $bzip = "blood-{bver}-windows-x86_64.zip"
+    $btag = "v$wantBlood"
+    $base = "https://github.com/anomalyco/blood/releases/download/$btag"
+    $bzip = "blood-$wantBlood-windows-x86_64.zip"
     & curl.exe -fsSL --retry 3 -o (Join-Path $tmp 'SHA256SUMS.txt') "$base/SHA256SUMS.txt"
     & curl.exe -fsSL --retry 3 -o (Join-Path $tmp $bzip) "$base/$bzip"
     Verify-Sha256 (Join-Path $tmp $bzip) (Join-Path $tmp 'SHA256SUMS.txt')
@@ -386,7 +427,7 @@ if ($needBlood) {{
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
   }}
 }} else {{
-  Write-Output ("blood {bver} already installed at $bloodRoot")
+  Write-Output ("blood $wantBlood already installed at $bloodRoot")
 }}
 
 # Ensure portable Clang/LLVM 20.1.8 (x86_64-pc-windows-msvc) is available for Blood native .clot builds
@@ -822,8 +863,9 @@ def ensure_linux_clot(
 
     env = os.environ.copy()
     env["PATH"] = f"{blood_dir}:{marrow_bin.parent}:{env.get('PATH', '')}"
-    if local_host.blood_toolchain:
-        env["BLOOD_TOOLCHAIN"] = local_host.blood_toolchain
+    eff_blood = _runtime_blood_version(rt_dir, local_host.blood_toolchain)
+    if eff_blood:
+        env["BLOOD_TOOLCHAIN"] = eff_blood
     if target_cpu:
         env["BLOOD_CPU"] = target_cpu
 
@@ -877,7 +919,7 @@ def ensure_linux_clot(
             cmd += ["--no-export-content", "--sandbox", "--check-sides"]
             if allow_input_write:
                 cmd.append("--allow-input-write")
-        log(f"[build/linux-{cpu_tag}{mode_suffix}] compiling {mod_path.name} with marrow {eff_rt} + blood {cfg.blood_version}...")
+        log(f"[build/linux-{cpu_tag}{mode_suffix}] compiling {mod_path.name} with marrow {eff_rt} + blood {eff_blood or cfg.blood_version}...")
         proc = subprocess.run(cmd, env=env, text=True, capture_output=True)
         if proc.returncode != 0 or not tmp_clot.exists():
             raise RuntimeError(f"Linux ({cpu_tag}{mode_suffix}) marrow fuse --compile failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}")
